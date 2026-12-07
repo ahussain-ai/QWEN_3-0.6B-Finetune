@@ -1,0 +1,20 @@
+"""GPU inventory and basic CUDA capability check."""
+
+import torch
+
+
+def main():
+    print("CUDA available:", torch.cuda.is_available())
+    print("GPU count:", torch.cuda.device_count())
+    print("NCCL available:", torch.distributed.is_nccl_available())
+    for index in range(torch.cuda.device_count()):
+        props = torch.cuda.get_device_properties(index)
+        print(
+            f"GPU {index}: {props.name} | "
+            f"{props.total_memory / 1024**3:.2f} GB | "
+            f"Capability {props.major}.{props.minor}"
+        )
+
+
+if __name__ == "__main__":
+    main()

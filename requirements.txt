@@ -1,0 +1,11 @@
+# PyTorch CUDA 13.0 build (GPU-enabled; not the CPU-only PyPI build)
+--extra-index-url https://download.pytorch.org/whl/cu130
+torch==2.14.1+cu130
+
+transformers
+datasets
+accelerate
+pyarrow>=19,<24
+numpy
+pandas
+tqdm

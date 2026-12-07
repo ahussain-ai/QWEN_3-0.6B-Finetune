@@ -1,0 +1,23 @@
+
+__pycache__/*
+
+
+# Dataset artifacts
+data/**/*.arrow
+data/**/dataset_info.json
+data/**/state.json
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+
+# Training checkpoints
+checkpoints/
+outputs/
+runs/
+
+# Environment
+venv/
+.env
+
+slm/*
