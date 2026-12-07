@@ -6,73 +6,83 @@ import os
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import gc
+import shutil
 import torch
 from datasets import load_from_disk
 from transformers import (
     AutoTokenizer,
     AutoModelForCausalLM,
+    EarlyStoppingCallback,
     TrainingArguments,
     Trainer,
 )
+from transformers.trainer_utils import get_last_checkpoint
 
 from config import (
-    MODEL_NAME, DATA_DIR, OUTPUT_DIR, FINAL_DIR, NUM_EPOCHS,
-    PER_DEVICE_BATCH_SIZE, PER_DEVICE_EVAL_BATCH_SIZE,
+    MODEL_NAME, DATA_DIR, OUTPUT_DIR, FINAL_DIR, NUM_EPOCHS, SEED,
+    RESUME_FROM_CHECKPOINT, PER_DEVICE_BATCH_SIZE, PER_DEVICE_EVAL_BATCH_SIZE,
     GRADIENT_ACCUMULATION_STEPS, LEARNING_RATE, WEIGHT_DECAY,
-    WARMUP_STEPS, MAX_GRAD_NORM, EVAL_STEPS, SAVE_STEPS,
-    LOGGING_STEPS, SAVE_TOTAL_LIMIT, PAD_TOKEN_ID,
-    LABEL_PAD_TOKEN_ID, PAD_TO_MULTIPLE_OF,
+    WARMUP_STEPS, WARMUP_RATIO, PRECISION, VALIDATE_DATASET,
+    MAX_GRAD_NORM, EVAL_STEPS, SAVE_STEPS,
+    LOGGING_STEPS, SAVE_TOTAL_LIMIT, EARLY_STOPPING_PATIENCE,
+    EARLY_STOPPING_THRESHOLD, LOAD_BEST_MODEL_AT_END,
+    PAD_TOKEN_ID, PAD_TO_MULTIPLE_OF,
 )
 from data.collator import AssistantOnlyDataCollator
+from data.validate_dataset import validate_dataset
 
 
-# DATA VALIDATION
-
-
-def validate_dataset(dataset, split_name):
-
-    required_columns = {
-        "input_ids",
-        "attention_mask",
-        "labels",
-    }
-
-    missing_columns = required_columns - set(dataset.column_names)
-
-    if missing_columns:
-        raise ValueError(
-            f"{split_name}: Missing columns: {missing_columns}"
-        )
-
-    if len(dataset) == 0:
-        raise ValueError(f"{split_name}: Dataset is empty.")
-
-    supervised_tokens = 0
-    empty_examples = 0
-
-    for example in dataset:
-
-        count = sum(
-            token != LABEL_PAD_TOKEN_ID
-            for token in example["labels"]
-        )
-
-        supervised_tokens += count
-
-        if count == 0:
-            empty_examples += 1
-
-    print(
-        f"{split_name}: {len(dataset):,} examples | "
-        f"{supervised_tokens:,} supervised tokens | "
-        f"{empty_examples:,} empty-label examples",
-        flush=True,
+def _resolve_precision(precision):
+    """Resolve mixed-precision TrainingArguments flags and a display label."""
+    mode = precision.strip().lower()
+    if mode == "auto":
+        if torch.cuda.is_bf16_supported():
+            return False, True, "BF16 mixed precision (auto)"
+        return True, False, "FP16 mixed precision (auto)"
+    if mode == "bf16":
+        if not torch.cuda.is_bf16_supported():
+            raise RuntimeError(
+                "QWEN_PRECISION=bf16 requested, but BF16 is not supported on this CUDA device."
+            )
+        return False, True, "BF16 mixed precision"
+    if mode == "fp16":
+        return True, False, "FP16 mixed precision"
+    if mode == "fp32":
+        return False, False, "FP32 full precision"
+    raise ValueError(
+        f"Unsupported QWEN_PRECISION={precision!r}. "
+        "Expected one of: auto, bf16, fp16, fp32."
     )
 
-    if supervised_tokens == 0 or empty_examples > 0:
-        raise ValueError(
-            f"{split_name}: Invalid supervised labels."
+
+def _resolve_warmup_kwargs(warmup_steps, warmup_ratio):
+    """Return TrainingArguments warmup kwargs compatible with Transformers v4 and v5."""
+    supports_warmup_ratio = "warmup_ratio" in TrainingArguments.__dataclass_fields__
+    value = warmup_steps if warmup_steps is not None else warmup_ratio
+    if value < 0:
+        raise ValueError(f"Warmup value must be >= 0, got {value}.")
+    if value < 1:
+        if supports_warmup_ratio:
+            return {"warmup_ratio": float(value)}, f"{value:.4g} (ratio)"
+        return {"warmup_steps": float(value)}, f"{value:.4g} (ratio)"
+    steps = int(value)
+    return {"warmup_steps": steps}, f"{steps} steps"
+
+
+def _resolve_resume_checkpoint(resume_setting, output_dir):
+    """Resolve optional checkpoint resume mode ('auto', false/empty, or explicit path)."""
+    raw = (resume_setting or "").strip()
+    if not raw or raw.lower() in {"false", "none", "0", "no"}:
+        return None
+    if raw.lower() in {"auto", "true", "1", "yes"}:
+        if os.path.isdir(output_dir):
+            return get_last_checkpoint(output_dir)
+        return None
+    if not os.path.isdir(raw):
+        raise FileNotFoundError(
+            f"QWEN_RESUME_FROM_CHECKPOINT path does not exist: {raw}"
         )
+    return raw
 
 
 
@@ -144,11 +154,10 @@ def run_training(distributed=False):
         flush=True,
     )
 
-    # Uncomment if you want a full dataset validation pass.
-    #
-    # validate_dataset(train_dataset, "Train")
-    # validate_dataset(validation_dataset, "Validation")
-    # validate_dataset(test_dataset, "Test")
+    if VALIDATE_DATASET and rank == 0:
+        validate_dataset(train_dataset, "Train")
+        validate_dataset(validation_dataset, "Validation")
+        validate_dataset(test_dataset, "Test")
 
    
     # MODEL
@@ -189,14 +198,38 @@ def run_training(distributed=False):
 
    
     # TRAINING ARGUMENTS
-   
+
+    if EARLY_STOPPING_PATIENCE < 0:
+        raise ValueError(
+            f"EARLY_STOPPING_PATIENCE must be >= 0, got {EARLY_STOPPING_PATIENCE}."
+        )
+    if LOAD_BEST_MODEL_AT_END and SAVE_STEPS % EVAL_STEPS != 0:
+        raise ValueError(
+            f"SAVE_STEPS ({SAVE_STEPS}) must be a multiple of EVAL_STEPS ({EVAL_STEPS}) "
+            "when LOAD_BEST_MODEL_AT_END is enabled."
+        )
+    if EARLY_STOPPING_PATIENCE > 0 and SAVE_STEPS != EVAL_STEPS and rank == 0:
+        print(
+            f"[Rank {rank}] Warning: SAVE_STEPS ({SAVE_STEPS}) differs from "
+            f"EVAL_STEPS ({EVAL_STEPS}); best checkpoints are only recorded on save steps.",
+            flush=True,
+        )
+
+    use_fp16, use_bf16, precision_label = _resolve_precision(PRECISION)
+    warmup_kwargs, warmup_label = _resolve_warmup_kwargs(
+        WARMUP_STEPS, WARMUP_RATIO
+    )
+    resume_checkpoint = _resolve_resume_checkpoint(
+        RESUME_FROM_CHECKPOINT, OUTPUT_DIR
+    )
 
     training_args = TrainingArguments(
 
         output_dir=OUTPUT_DIR,
 
-        # Training duration
+        # Training duration & reproducibility
         num_train_epochs=NUM_EPOCHS,
+        seed=SEED,
 
         # Batch configuration
         per_device_train_batch_size=PER_DEVICE_BATCH_SIZE,
@@ -213,14 +246,14 @@ def run_training(distributed=False):
 
         # Scheduler
         lr_scheduler_type="cosine",
-        warmup_steps=WARMUP_STEPS,
+        **warmup_kwargs,
 
         # Gradient clipping
         max_grad_norm=MAX_GRAD_NORM,
 
         # Precision
-        fp16=True,
-        bf16=False,
+        fp16=use_fp16,
+        bf16=use_bf16,
 
         # Validation
         eval_strategy="steps",
@@ -229,11 +262,14 @@ def run_training(distributed=False):
         prediction_loss_only=True,
         eval_accumulation_steps=8,
 
-        # CHECKPOINTING
+        # CHECKPOINTING & BEST-MODEL TRACKING
         save_strategy="steps",
         save_steps=SAVE_STEPS,
         save_total_limit=SAVE_TOTAL_LIMIT,
         save_only_model=False,
+        load_best_model_at_end=LOAD_BEST_MODEL_AT_END,
+        metric_for_best_model="eval_loss",
+        greater_is_better=False,
 
         # Logging
         logging_strategy="steps",
@@ -272,7 +308,15 @@ def run_training(distributed=False):
 
    
     # TRAINER
-   
+
+    callbacks = []
+    if EARLY_STOPPING_PATIENCE > 0:
+        callbacks.append(
+            EarlyStoppingCallback(
+                early_stopping_patience=EARLY_STOPPING_PATIENCE,
+                early_stopping_threshold=EARLY_STOPPING_THRESHOLD,
+            )
+        )
 
     trainer = Trainer(
         model=model,
@@ -281,6 +325,7 @@ def run_training(distributed=False):
         eval_dataset=validation_dataset,
         data_collator=data_collator,
         processing_class=tokenizer,
+        callbacks=callbacks or None,
     )
 
    
@@ -294,6 +339,11 @@ def run_training(distributed=False):
         print("=" * 65)
 
         print(f"Epochs: {NUM_EPOCHS}")
+        print(f"Seed: {SEED}")
+        print(
+            "Resume from checkpoint: "
+            f"{resume_checkpoint if resume_checkpoint else 'DISABLED (fresh run)'}"
+        )
 
         print(
             f"Per-GPU batch size: {PER_DEVICE_BATCH_SIZE}"
@@ -312,14 +362,30 @@ def run_training(distributed=False):
         )
 
         print(f"Learning rate: {LEARNING_RATE}")
-        print(f"Warmup steps: {WARMUP_STEPS}")
+        print(f"Warmup: {warmup_label}")
 
-        print("Precision: FP16 mixed precision")
+        print(f"Precision: {precision_label}")
+        print(
+            "Startup dataset validation: "
+            f"{'ENABLED' if VALIDATE_DATASET else 'DISABLED'}"
+        )
         print("Distributed training: FSDP2" if distributed else "Distributed training: disabled (single GPU)")
 
         print(f"Validation interval: {EVAL_STEPS}")
         print(f"Checkpoint interval: {SAVE_STEPS}")
         print(f"Maximum retained checkpoints: {SAVE_TOTAL_LIMIT}")
+        if EARLY_STOPPING_PATIENCE > 0:
+            print(
+                f"Early stopping: ENABLED "
+                f"(patience={EARLY_STOPPING_PATIENCE}, "
+                f"threshold={EARLY_STOPPING_THRESHOLD})"
+            )
+        else:
+            print("Early stopping: DISABLED")
+        print(
+            "Load best model at end: "
+            f"{'ENABLED' if LOAD_BEST_MODEL_AT_END else 'DISABLED'}"
+        )
 
         print("Full optimizer/scheduler state: ENABLED")
         print("Final model saving: ENABLED")
@@ -328,12 +394,10 @@ def run_training(distributed=False):
 
    
     # TRAIN
-   
 
-    # Fresh assistant-only training stage.
-    # Do NOT resume the previous full-sequence optimizer state.
-
-    train_result = trainer.train()
+    train_result = trainer.train(resume_from_checkpoint=resume_checkpoint)
+    trainer.save_metrics("train", train_result.metrics)
+    trainer.save_state()
 
     if trainer.is_world_process_zero():
 
@@ -346,10 +410,25 @@ def run_training(distributed=False):
             train_result.metrics,
             flush=True,
         )
+        if trainer.state.max_steps and trainer.state.global_step < trainer.state.max_steps:
+            print(
+                f"Stopped early at step {trainer.state.global_step} "
+                f"of {trainer.state.max_steps}.",
+                flush=True,
+            )
+        if trainer.state.best_metric is not None:
+            print(
+                f"Best validation loss: {trainer.state.best_metric:.6f} "
+                f"(checkpoint: {trainer.state.best_model_checkpoint})",
+                flush=True,
+            )
 
    
     # FINAL TEST EVALUATION
    
+
+    if EARLY_STOPPING_PATIENCE > 0:
+        trainer.remove_callback(EarlyStoppingCallback)
 
     if trainer.is_world_process_zero():
 
@@ -362,6 +441,7 @@ def run_training(distributed=False):
         eval_dataset=test_dataset,
         metric_key_prefix="test",
     )
+    trainer.save_metrics("test", test_metrics)
 
     if trainer.is_world_process_zero():
 
@@ -387,6 +467,16 @@ def run_training(distributed=False):
     if trainer.is_world_process_zero():
 
         tokenizer.save_pretrained(FINAL_DIR)
+        if os.path.abspath(OUTPUT_DIR) != os.path.abspath(FINAL_DIR):
+            for filename in (
+                "train_results.json",
+                "test_results.json",
+                "all_results.json",
+                "trainer_state.json",
+            ):
+                src = os.path.join(OUTPUT_DIR, filename)
+                if os.path.isfile(src):
+                    shutil.copy2(src, os.path.join(FINAL_DIR, filename))
 
         print(
             f"Final model saved to: {FINAL_DIR}",

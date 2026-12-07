@@ -1,6 +1,7 @@
 """Download, split, assistant-mask, length-filter, validate, and save data."""
 
 import argparse
+import shutil
 from collections import Counter
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from config import (
     DATASET_MAP_BATCH_SIZE,
     DATASET_SOURCE,
     DATA_DIR,
+    LABEL_PAD_TOKEN_ID,
     MAX_LENGTH,
     MODEL_NAME,
     SPLIT_SEED,
@@ -79,23 +81,33 @@ def prepare_dataset(source=DATASET_SOURCE, output_dir=DATA_DIR,
     filtered = DatasetDict()
     for split_name, split in tokenized.items():
         before = len(split)
-        filtered[split_name] = split.filter(
+        length_filtered = split.filter(
             lambda example: len(example["input_ids"]) <= max_length,
             desc=f"Filtering {split_name} examples by sequence length",
         )
-        print(f"{split_name}: before={before}, after={len(filtered[split_name])}")
+        after_length = len(length_filtered)
+        filtered[split_name] = length_filtered.filter(
+            lambda example: any(
+                label != LABEL_PAD_TOKEN_ID for label in example["labels"]
+            ),
+            desc=f"Filtering empty assistant responses: {split_name}",
+        )
+        print(
+            f"{split_name}: before={before}, after_length={after_length}, "
+            f"after_non_empty={len(filtered[split_name])}"
+        )
         if len(filtered[split_name]) == 0:
             raise ValueError(f"No examples remain in {split_name} after filtering.")
         max_remaining = max(len(x) for x in filtered[split_name]["input_ids"])
         print("Maximum remaining length:", max_remaining)
 
-    # Preserve the notebook's optional empty-assistant filtering as comments.
-    # filtered["train"] = filtered["train"].filter(
-    #     lambda x: any(label != -100 for label in x["labels"]),
-    #     desc="Filtering empty assistant responses from training samples"
-    # )
-
     output_path = Path(output_dir)
+    if (output_path / "dataset_dict.json").exists():
+        for split_name in filtered.keys():
+            split_dir = output_path / split_name
+            if split_dir.is_dir():
+                shutil.rmtree(split_dir)
+        (output_path / "dataset_dict.json").unlink(missing_ok=True)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     filtered.save_to_disk(str(output_path))
     print("Dataset saved successfully!")
