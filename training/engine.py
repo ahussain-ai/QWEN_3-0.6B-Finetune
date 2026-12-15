@@ -1,5 +1,3 @@
-
-
 import os
 
 # Set before importing torch
@@ -10,30 +8,58 @@ import shutil
 import torch
 from datasets import load_from_disk
 from transformers import (
-    AutoTokenizer,
     AutoModelForCausalLM,
     EarlyStoppingCallback,
-    TrainingArguments,
-    Trainer,
 )
 from transformers.trainer_utils import get_last_checkpoint
+from trl import SFTConfig, SFTTrainer
 
 from config import (
     MODEL_NAME, DATA_DIR, OUTPUT_DIR, FINAL_DIR, NUM_EPOCHS, SEED,
     RESUME_FROM_CHECKPOINT, PER_DEVICE_BATCH_SIZE, PER_DEVICE_EVAL_BATCH_SIZE,
     GRADIENT_ACCUMULATION_STEPS, LEARNING_RATE, WEIGHT_DECAY,
     WARMUP_STEPS, WARMUP_RATIO, PRECISION, VALIDATE_DATASET,
-    MAX_GRAD_NORM, EVAL_STEPS, SAVE_STEPS,
+    MAX_LENGTH, ASSISTANT_ONLY_LOSS, ENABLE_THINKING, PACKING,
+    ENGLISH_REPLAY_ENFORCE_SAMPLER, ENGLISH_REPLAY_RATIO,
+    MAX_GRAD_NORM, GRADIENT_CHECKPOINTING, EVAL_STEPS,
+    EVAL_MAX_SAMPLES, EVAL_SAMPLE_RATIO, EVAL_SAMPLE_SEED, SAVE_STEPS,
     LOGGING_STEPS, SAVE_TOTAL_LIMIT, EARLY_STOPPING_PATIENCE,
     EARLY_STOPPING_THRESHOLD, LOAD_BEST_MODEL_AT_END,
-    PAD_TOKEN_ID, PAD_TO_MULTIPLE_OF,
+    PAD_TOKEN_ID, PAD_TO_MULTIPLE_OF, DATALOADER_NUM_WORKERS, SPLIT_SEED,
+    EVAL_COMPARE_BASE, EVAL_SPLITS, EVAL_GENERATION_SAMPLES,
+    EVAL_MAX_NEW_TOKENS, EVAL_TEMPERATURE, EVAL_TOP_P,
 )
-from data.collator import AssistantOnlyDataCollator
-from data.validate_dataset import validate_dataset
+from data.validate_dataset import (
+    ensure_conversational_dataset,
+    load_tokenizer,
+    validate_dataset,
+)
+from training.replay_sampler import (
+    InterleavedReplaySampler,
+    summarize_replay_split,
+)
 
 
-def _resolve_precision(precision):
-    """Resolve mixed-precision TrainingArguments flags and a display label."""
+class ReplayRatioSFTTrainer(SFTTrainer):
+    """SFTTrainer that enforces balanced Indic/English replay when metadata is provided."""
+
+    def __init__(self, *args, replay_domains=None, **kwargs):
+        self.replay_domains = replay_domains
+        super().__init__(*args, **kwargs)
+
+    def _get_train_sampler(self, train_dataset=None):
+        target_dataset = train_dataset if train_dataset is not None else self.train_dataset
+        if (
+            self.replay_domains is not None
+            and target_dataset is not None
+            and len(target_dataset) == len(self.replay_domains)
+        ):
+            return InterleavedReplaySampler(self.replay_domains, seed=self.args.seed)
+        return super()._get_train_sampler(train_dataset)
+
+
+def resolve_precision(precision):
+    """Resolve mixed-precision SFTConfig flags and a display label."""
     mode = precision.strip().lower()
     if mode == "auto":
         if torch.cuda.is_bf16_supported():
@@ -55,9 +81,16 @@ def _resolve_precision(precision):
     )
 
 
+def _resolve_chat_template_kwargs(enable_thinking):
+    """Pass chat_template_kwargs to SFTConfig only on TRL versions that support it."""
+    if "chat_template_kwargs" in SFTConfig.__dataclass_fields__:
+        return {"chat_template_kwargs": {"enable_thinking": enable_thinking}}
+    return {}
+
+
 def _resolve_warmup_kwargs(warmup_steps, warmup_ratio):
-    """Return TrainingArguments warmup kwargs compatible with Transformers v4 and v5."""
-    supports_warmup_ratio = "warmup_ratio" in TrainingArguments.__dataclass_fields__
+    """Return SFTConfig warmup kwargs compatible with Transformers v4 and v5."""
+    supports_warmup_ratio = "warmup_ratio" in SFTConfig.__dataclass_fields__
     value = warmup_steps if warmup_steps is not None else warmup_ratio
     if value < 0:
         raise ValueError(f"Warmup value must be >= 0, got {value}.")
@@ -85,88 +118,127 @@ def _resolve_resume_checkpoint(resume_setting, output_dir):
     return raw
 
 
+def _run_test_eval(trainer, dataset, metric_key_prefix, header, start_msg):
+    """Evaluate on a test split, save metrics, and print a summary table."""
+    print(f"\n{start_msg}", flush=True)
+    metrics = trainer.evaluate(
+        eval_dataset=dataset,
+        metric_key_prefix=metric_key_prefix,
+    )
+    trainer.save_metrics(metric_key_prefix, metrics)
+
+    print("\n" + "=" * 65)
+    print(header)
+    print("=" * 65)
+    for key, value in metrics.items():
+        print(f"{key}: {value}")
+    return metrics
+
+
+def _subsample_validation_dataset(dataset, max_samples, sample_ratio, seed):
+    """Deterministically cap validation examples used during periodic training eval."""
+    if max_samples < 0:
+        raise ValueError(f"EVAL_MAX_SAMPLES must be >= 0, got {max_samples}.")
+    if not (0.0 < sample_ratio <= 1.0):
+        raise ValueError(
+            f"EVAL_SAMPLE_RATIO must be in (0, 1], got {sample_ratio}."
+        )
+    target = len(dataset)
+    if sample_ratio < 1.0:
+        target = max(1, int(target * sample_ratio))
+    if max_samples > 0:
+        target = min(target, max_samples)
+    if target < len(dataset):
+        return dataset.shuffle(seed=seed).select(range(target))
+    return dataset
+
 
 # MAIN
 
 
-def run_training(distributed=False):
+def run_training():
 
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is required for model training.")
 
-    rank = int(os.environ.get("RANK", 0))
-    local_rank = int(os.environ.get("LOCAL_RANK", 0))
-    world_size = int(os.environ.get("WORLD_SIZE", 1))
+    torch.cuda.set_device(0)
+    torch.cuda.reset_peak_memory_stats(0)
 
-    if distributed and world_size < 2:
-        raise RuntimeError("FSDP2 training requires at least two processes.")
-    if not distributed and world_size != 1:
-        raise RuntimeError("Single-GPU training must run with WORLD_SIZE=1.")
+    print("\nStarting single-GPU training process.", flush=True)
 
-    torch.cuda.set_device(local_rank)
-    torch.cuda.reset_peak_memory_stats(local_rank)
-
-    print(
-        f"\n[Rank {rank}] Starting training process.",
-        flush=True,
-    )
-
-   
     # TOKENIZER
-   
 
-    print(f"[Rank {rank}] Loading tokenizer...", flush=True)
+    print("Loading tokenizer...", flush=True)
 
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+    tokenizer = load_tokenizer(MODEL_NAME, expected_pad_token_id=PAD_TOKEN_ID)
 
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
-
-    if tokenizer.pad_token_id != PAD_TOKEN_ID:
-        raise ValueError(
-            f"Unexpected PAD token ID: {tokenizer.pad_token_id}. "
-            f"Expected {PAD_TOKEN_ID}."
-        )
-
-   
     # DATASETS
-   
 
-    print(f"[Rank {rank}] Loading datasets...", flush=True)
+    print("Loading datasets...", flush=True)
 
-    train_dataset = load_from_disk(
-        f"{DATA_DIR}/train"
+    raw_train_dataset = load_from_disk(f"{DATA_DIR}/train")
+    replay_stats = summarize_replay_split(raw_train_dataset)
+    train_dataset = ensure_conversational_dataset(raw_train_dataset, "Train")
+    validation_dataset = ensure_conversational_dataset(
+        load_from_disk(f"{DATA_DIR}/validation"), "Validation"
+    )
+    test_dataset = ensure_conversational_dataset(
+        load_from_disk(f"{DATA_DIR}/test"), "Test"
+    )
+    test_english_path = f"{DATA_DIR}/test_english"
+    test_english_dataset = (
+        ensure_conversational_dataset(
+            load_from_disk(test_english_path), "Test (English)"
+        )
+        if os.path.isdir(test_english_path)
+        else None
     )
 
-    validation_dataset = load_from_disk(
-        f"{DATA_DIR}/validation"
+    full_val_size = len(validation_dataset)
+    validation_dataset = _subsample_validation_dataset(
+        validation_dataset,
+        EVAL_MAX_SAMPLES,
+        EVAL_SAMPLE_RATIO,
+        EVAL_SAMPLE_SEED,
     )
-
-    test_dataset = load_from_disk(
-        f"{DATA_DIR}/test"
-    )
-
-    print(
-        f"[Rank {rank}] Dataset sizes: "
+    if len(validation_dataset) < full_val_size:
+        print(
+            f"Subsampled validation split for training eval: "
+            f"{len(validation_dataset):,} / {full_val_size:,} examples "
+            f"(seed={EVAL_SAMPLE_SEED})",
+            flush=True,
+        )
+    size_summary = (
+        f"Dataset sizes: "
         f"Train={len(train_dataset):,}, "
         f"Validation={len(validation_dataset):,}, "
-        f"Test={len(test_dataset):,}",
-        flush=True,
+        f"Test={len(test_dataset):,}"
     )
+    if test_english_dataset is not None:
+        size_summary += f", Test (English)={len(test_english_dataset):,}"
+    print(size_summary, flush=True)
+    if replay_stats is not None:
+        replay_msg = (
+            f"English replay mix: {replay_stats['english_samples']:,} english / "
+            f"{replay_stats['total_samples']:,} train examples ({replay_stats['sample_ratio']:.2%})"
+        )
+        if "supervised_token_ratio" in replay_stats:
+            replay_msg += (
+                f" | supervised-token share={replay_stats['supervised_token_ratio']:.2%} "
+                f"(target={ENGLISH_REPLAY_RATIO:.2%})"
+            )
+        print(replay_msg, flush=True)
 
-    if VALIDATE_DATASET and rank == 0:
+    if VALIDATE_DATASET:
         validate_dataset(train_dataset, "Train")
         validate_dataset(validation_dataset, "Validation")
         validate_dataset(test_dataset, "Test")
+        if test_english_dataset is not None:
+            validate_dataset(test_english_dataset, "Test (English)")
 
-   
     # MODEL
-   
 
-    print(
-        f"[Rank {rank}] Loading Qwen3-0.6B...",
-        flush=True,
-    )
+    print(f"Loading {MODEL_NAME}...", flush=True)
 
     model = AutoModelForCausalLM.from_pretrained(
         MODEL_NAME,
@@ -182,22 +254,9 @@ def run_training(distributed=False):
         for parameter in model.parameters()
     )
 
-    print(
-        f"[Rank {rank}] Parameters: {total_params:,}",
-        flush=True,
-    )
+    print(f"Parameters: {total_params:,}", flush=True)
 
-   
-    # DATA COLLATOR
-   
-
-    data_collator = AssistantOnlyDataCollator(
-        tokenizer=tokenizer,
-        pad_to_multiple_of=PAD_TO_MULTIPLE_OF,
-    )
-
-   
-    # TRAINING ARGUMENTS
+    # SFT CONFIGURATION
 
     if EARLY_STOPPING_PATIENCE < 0:
         raise ValueError(
@@ -208,14 +267,14 @@ def run_training(distributed=False):
             f"SAVE_STEPS ({SAVE_STEPS}) must be a multiple of EVAL_STEPS ({EVAL_STEPS}) "
             "when LOAD_BEST_MODEL_AT_END is enabled."
         )
-    if EARLY_STOPPING_PATIENCE > 0 and SAVE_STEPS != EVAL_STEPS and rank == 0:
+    if EARLY_STOPPING_PATIENCE > 0 and SAVE_STEPS != EVAL_STEPS:
         print(
-            f"[Rank {rank}] Warning: SAVE_STEPS ({SAVE_STEPS}) differs from "
+            f"Warning: SAVE_STEPS ({SAVE_STEPS}) differs from "
             f"EVAL_STEPS ({EVAL_STEPS}); best checkpoints are only recorded on save steps.",
             flush=True,
         )
 
-    use_fp16, use_bf16, precision_label = _resolve_precision(PRECISION)
+    use_fp16, use_bf16, precision_label = resolve_precision(PRECISION)
     warmup_kwargs, warmup_label = _resolve_warmup_kwargs(
         WARMUP_STEPS, WARMUP_RATIO
     )
@@ -223,7 +282,7 @@ def run_training(distributed=False):
         RESUME_FROM_CHECKPOINT, OUTPUT_DIR
     )
 
-    training_args = TrainingArguments(
+    training_args = SFTConfig(
 
         output_dir=OUTPUT_DIR,
 
@@ -234,10 +293,7 @@ def run_training(distributed=False):
         # Batch configuration
         per_device_train_batch_size=PER_DEVICE_BATCH_SIZE,
         per_device_eval_batch_size=PER_DEVICE_EVAL_BATCH_SIZE,
-
-        gradient_accumulation_steps=(
-            GRADIENT_ACCUMULATION_STEPS
-        ),
+        gradient_accumulation_steps=GRADIENT_ACCUMULATION_STEPS,
 
         # Optimizer
         learning_rate=LEARNING_RATE,
@@ -251,18 +307,30 @@ def run_training(distributed=False):
         # Gradient clipping
         max_grad_norm=MAX_GRAD_NORM,
 
-        # Precision
+        # Precision & memory
         fp16=use_fp16,
         bf16=use_bf16,
+        gradient_checkpointing=GRADIENT_CHECKPOINTING,
+        gradient_checkpointing_kwargs=(
+            {"use_reentrant": False}
+            if GRADIENT_CHECKPOINTING
+            else None
+        ),
+
+        # SFT formatting & masking
+        max_length=MAX_LENGTH,
+        packing=PACKING,
+        assistant_only_loss=ASSISTANT_ONLY_LOSS,
+        pad_to_multiple_of=PAD_TO_MULTIPLE_OF,
+        **_resolve_chat_template_kwargs(ENABLE_THINKING),
 
         # Validation
         eval_strategy="steps",
         eval_steps=EVAL_STEPS,
-
         prediction_loss_only=True,
         eval_accumulation_steps=8,
 
-        # CHECKPOINTING & BEST-MODEL TRACKING
+        # Checkpointing & best-model tracking
         save_strategy="steps",
         save_steps=SAVE_STEPS,
         save_total_limit=SAVE_TOTAL_LIMIT,
@@ -276,38 +344,19 @@ def run_training(distributed=False):
         logging_steps=LOGGING_STEPS,
 
         # Runtime
-        dataloader_num_workers=2,
+        dataloader_num_workers=DATALOADER_NUM_WORKERS,
         dataloader_pin_memory=True,
-
         disable_tqdm=False,
         logging_first_step=True,
 
         # Dataset handling
-        remove_unused_columns=False,
-        average_tokens_across_devices=True,
+        remove_unused_columns=True,
 
         # Reporting
         report_to="none",
-
-        # FSDP2 is enabled only for the multi-GPU path.
-        fsdp="full_shard" if distributed else "",
-
-        fsdp_config=(
-            {
-                "version": 2,
-                "reshard_after_forward": True,
-                "auto_wrap_policy": "TRANSFORMER_BASED_WRAP",
-                "transformer_layer_cls_to_wrap": ["Qwen3DecoderLayer"],
-                "activation_checkpointing": True,
-                "cpu_offload": False,
-                "state_dict_type": "FULL_STATE_DICT",
-            }
-            if distributed else None
-        ),
     )
 
-   
-    # TRAINER
+    # SFT TRAINER
 
     callbacks = []
     if EARLY_STOPPING_PATIENCE > 0:
@@ -318,187 +367,204 @@ def run_training(distributed=False):
             )
         )
 
-    trainer = Trainer(
+    use_replay_sampler = (
+        ENGLISH_REPLAY_ENFORCE_SAMPLER
+        and not PACKING
+        and replay_stats is not None
+        and replay_stats["english_samples"] > 0
+        and replay_stats["indic_samples"] > 0
+    )
+    trainer = ReplayRatioSFTTrainer(
         model=model,
         args=training_args,
         train_dataset=train_dataset,
         eval_dataset=validation_dataset,
-        data_collator=data_collator,
         processing_class=tokenizer,
         callbacks=callbacks or None,
+        replay_domains=replay_stats["domains"] if use_replay_sampler else None,
     )
 
-   
-    # TRAINING SUMMARY
-   
-
-    if trainer.is_world_process_zero():
-
-        print("\n" + "=" * 65)
-        print("QWEN3-0.6B ASSISTANT-ONLY FINE-TUNING")
-        print("=" * 65)
-
-        print(f"Epochs: {NUM_EPOCHS}")
-        print(f"Seed: {SEED}")
-        print(
-            "Resume from checkpoint: "
-            f"{resume_checkpoint if resume_checkpoint else 'DISABLED (fresh run)'}"
-        )
-
-        print(
-            f"Per-GPU batch size: {PER_DEVICE_BATCH_SIZE}"
-        )
-
-        print(
-            f"Gradient accumulation: "
-            f"{GRADIENT_ACCUMULATION_STEPS}"
-        )
-
-        print(
-            "Effective batch size:",
-            PER_DEVICE_BATCH_SIZE
-            * GRADIENT_ACCUMULATION_STEPS
-            * world_size,
-        )
-
-        print(f"Learning rate: {LEARNING_RATE}")
-        print(f"Warmup: {warmup_label}")
-
-        print(f"Precision: {precision_label}")
-        print(
-            "Startup dataset validation: "
-            f"{'ENABLED' if VALIDATE_DATASET else 'DISABLED'}"
-        )
-        print("Distributed training: FSDP2" if distributed else "Distributed training: disabled (single GPU)")
-
-        print(f"Validation interval: {EVAL_STEPS}")
-        print(f"Checkpoint interval: {SAVE_STEPS}")
-        print(f"Maximum retained checkpoints: {SAVE_TOTAL_LIMIT}")
-        if EARLY_STOPPING_PATIENCE > 0:
-            print(
-                f"Early stopping: ENABLED "
-                f"(patience={EARLY_STOPPING_PATIENCE}, "
-                f"threshold={EARLY_STOPPING_THRESHOLD})"
-            )
+    if ASSISTANT_ONLY_LOSS:
+        train_cols = set(trainer.train_dataset.column_names)
+        if "labels" in train_cols:
+            sample_labels = trainer.train_dataset[0]["labels"]
+            masked = sum(1 for tok in sample_labels if tok == -100)
+            supervised = len(sample_labels) - masked
+        elif "assistant_masks" in train_cols:
+            sample_mask = trainer.train_dataset[0]["assistant_masks"]
+            supervised = sum(sample_mask)
+            masked = len(sample_mask) - supervised
         else:
-            print("Early stopping: DISABLED")
+            raise ValueError(
+                "TRL SFTTrainer did not produce 'labels' or 'assistant_masks' with assistant_only_loss=True."
+            )
+        if masked == 0 or supervised == 0:
+            raise ValueError(
+                f"Sample 0 has invalid TRL assistant-only masking (masked={masked}, supervised={supervised})."
+            )
         print(
-            "Load best model at end: "
-            f"{'ENABLED' if LOAD_BEST_MODEL_AT_END else 'DISABLED'}"
+            f"TRL assistant-only masking verified on sample 0: "
+            f"{supervised}/{masked + supervised} tokens supervised ({masked} masked).",
+            flush=True,
         )
 
-        print("Full optimizer/scheduler state: ENABLED")
-        print("Final model saving: ENABLED")
+    # TRAINING SUMMARY
 
-        print("=" * 65 + "\n")
+    print("\n" + "=" * 65)
+    print(f"{MODEL_NAME} TRL SFTTrainer FINE-TUNING (SINGLE GPU)")
+    print("=" * 65)
 
-   
+    print(f"Epochs: {NUM_EPOCHS}")
+    print(f"Seed: {SEED}")
+    print(
+        "Resume from checkpoint: "
+        f"{resume_checkpoint if resume_checkpoint else 'DISABLED (fresh run)'}"
+    )
+    print(f"Batch size: {PER_DEVICE_BATCH_SIZE}")
+    print(f"Gradient accumulation: {GRADIENT_ACCUMULATION_STEPS}")
+    print(
+        "Effective batch size:",
+        PER_DEVICE_BATCH_SIZE * GRADIENT_ACCUMULATION_STEPS,
+    )
+    print(f"Learning rate: {LEARNING_RATE}")
+    print(f"Warmup: {warmup_label}")
+    print(f"Precision: {precision_label}")
+    print(f"Max sequence length: {MAX_LENGTH}")
+    print(f"Assistant-only loss: {'ENABLED' if ASSISTANT_ONLY_LOSS else 'DISABLED'}")
+    print(f"Enable thinking: {ENABLE_THINKING}")
+    print(f"Packing: {'ENABLED' if PACKING else 'DISABLED'}")
+    print(
+        "Startup dataset validation: "
+        f"{'ENABLED' if VALIDATE_DATASET else 'DISABLED'}"
+    )
+    print(
+        "Gradient checkpointing: "
+        f"{'ENABLED' if GRADIENT_CHECKPOINTING else 'DISABLED'}"
+    )
+    print(f"Validation interval: {EVAL_STEPS}")
+    print(f"Validation samples per eval: {len(validation_dataset):,}")
+    print(f"Checkpoint interval: {SAVE_STEPS}")
+    print(f"Maximum retained checkpoints: {SAVE_TOTAL_LIMIT}")
+    if EARLY_STOPPING_PATIENCE > 0:
+        print(
+            f"Early stopping: ENABLED "
+            f"(patience={EARLY_STOPPING_PATIENCE}, "
+            f"threshold={EARLY_STOPPING_THRESHOLD})"
+        )
+    else:
+        print("Early stopping: DISABLED")
+    print(
+        "Load best model at end: "
+        f"{'ENABLED' if LOAD_BEST_MODEL_AT_END else 'DISABLED'}"
+    )
+    print("Full optimizer/scheduler state: ENABLED")
+    print("Final model saving: ENABLED")
+
+    print("=" * 65 + "\n")
+
     # TRAIN
 
     train_result = trainer.train(resume_from_checkpoint=resume_checkpoint)
     trainer.save_metrics("train", train_result.metrics)
     trainer.save_state()
 
-    if trainer.is_world_process_zero():
+    print("\n" + "=" * 65)
+    print("TRAINING COMPLETED")
+    print("=" * 65)
 
-        print("\n" + "=" * 65)
-        print("TRAINING COMPLETED")
-        print("=" * 65)
-
+    print(
+        "Training metrics:",
+        train_result.metrics,
+        flush=True,
+    )
+    if trainer.state.max_steps and trainer.state.global_step < trainer.state.max_steps:
         print(
-            "Training metrics:",
-            train_result.metrics,
+            f"Stopped early at step {trainer.state.global_step} "
+            f"of {trainer.state.max_steps}.",
             flush=True,
         )
-        if trainer.state.max_steps and trainer.state.global_step < trainer.state.max_steps:
-            print(
-                f"Stopped early at step {trainer.state.global_step} "
-                f"of {trainer.state.max_steps}.",
-                flush=True,
-            )
-        if trainer.state.best_metric is not None:
-            print(
-                f"Best validation loss: {trainer.state.best_metric:.6f} "
-                f"(checkpoint: {trainer.state.best_model_checkpoint})",
-                flush=True,
-            )
+    if trainer.state.best_metric is not None:
+        print(
+            f"Best validation loss: {trainer.state.best_metric:.6f} "
+            f"(checkpoint: {trainer.state.best_model_checkpoint})",
+            flush=True,
+        )
 
-   
     # FINAL TEST EVALUATION
-   
 
     if EARLY_STOPPING_PATIENCE > 0:
         trainer.remove_callback(EarlyStoppingCallback)
 
-    if trainer.is_world_process_zero():
+    _run_test_eval(
+        trainer,
+        test_dataset,
+        "test",
+        "FINAL TEST RESULTS",
+        "Starting final test evaluation...",
+    )
 
-        print(
-            "\nStarting final test evaluation...",
-            flush=True,
+    if test_english_dataset is not None:
+        _run_test_eval(
+            trainer,
+            test_english_dataset,
+            "test_english",
+            "FINAL ENGLISH RETENTION TEST RESULTS",
+            "Starting English retention test evaluation...",
         )
 
-    test_metrics = trainer.evaluate(
-        eval_dataset=test_dataset,
-        metric_key_prefix="test",
-    )
-    trainer.save_metrics("test", test_metrics)
-
-    if trainer.is_world_process_zero():
-
-        print("\n" + "=" * 65)
-        print("FINAL TEST RESULTS")
-        print("=" * 65)
-
-        for key, value in test_metrics.items():
-            print(f"{key}: {value}")
-
-   
     # SAVE FINAL MODEL
-   
 
-    print(
-        f"[Rank {rank}] Saving final model...",
-        flush=True,
-    )
+    print("Saving final model...", flush=True)
 
-    # All ranks participate in FSDP model-state gathering.
     trainer.save_model(FINAL_DIR)
+    tokenizer.save_pretrained(FINAL_DIR)
+    if os.path.abspath(OUTPUT_DIR) != os.path.abspath(FINAL_DIR):
+        for filename in (
+            "train_results.json",
+            "test_results.json",
+            "test_english_results.json",
+            "all_results.json",
+            "trainer_state.json",
+        ):
+            src = os.path.join(OUTPUT_DIR, filename)
+            if os.path.isfile(src):
+                shutil.copy2(src, os.path.join(FINAL_DIR, filename))
 
-    if trainer.is_world_process_zero():
+    print(f"Final model saved to: {FINAL_DIR}", flush=True)
 
-        tokenizer.save_pretrained(FINAL_DIR)
-        if os.path.abspath(OUTPUT_DIR) != os.path.abspath(FINAL_DIR):
-            for filename in (
-                "train_results.json",
-                "test_results.json",
-                "all_results.json",
-                "trainer_state.json",
-            ):
-                src = os.path.join(OUTPUT_DIR, filename)
-                if os.path.isfile(src):
-                    shutil.copy2(src, os.path.join(FINAL_DIR, filename))
-
-        print(
-            f"Final model saved to: {FINAL_DIR}",
-            flush=True,
-        )
-
-   
     # GPU MEMORY
-   
 
-    peak_memory = (
-        torch.cuda.max_memory_allocated(local_rank)
-        / (1024 ** 3)
-    )
+    peak_memory = torch.cuda.max_memory_allocated(0) / (1024 ** 3)
 
     print(
-        f"[Rank {rank}] Peak GPU allocated memory: "
-        f"{peak_memory:.2f} GB",
+        f"Peak GPU allocated memory: {peak_memory:.2f} GB",
         flush=True,
     )
 
+    del trainer, model
     gc.collect()
     torch.cuda.empty_cache()
 
+    if EVAL_COMPARE_BASE:
+        from evaluation.compare import compare_models
 
+        print("\nRunning post-training base vs. trained evaluation...", flush=True)
+        compare_models(
+            base_model=MODEL_NAME,
+            trained_model=FINAL_DIR,
+            data_dir=DATA_DIR,
+            output_dir=os.path.join(FINAL_DIR, "eval_comparison"),
+            splits=EVAL_SPLITS,
+            generation_samples=EVAL_GENERATION_SAMPLES,
+            max_new_tokens=EVAL_MAX_NEW_TOKENS,
+            temperature=EVAL_TEMPERATURE,
+            top_p=EVAL_TOP_P,
+            batch_size=PER_DEVICE_EVAL_BATCH_SIZE,
+            precision=PRECISION,
+            enable_thinking=ENABLE_THINKING,
+            assistant_only_loss=ASSISTANT_ONLY_LOSS,
+            max_length=MAX_LENGTH,
+            pad_token_id=PAD_TOKEN_ID,
+            pad_to_multiple_of=PAD_TO_MULTIPLE_OF,
+            seed=SPLIT_SEED,
+        )

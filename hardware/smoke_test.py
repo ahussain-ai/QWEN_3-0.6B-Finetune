@@ -1,36 +1,48 @@
-"""One-batch forward/backward smoke test from the notebooks."""
+"""One-batch forward/backward smoke test using TRL SFTTrainer and assistant_only_loss."""
 
 import argparse
 import gc
+import tempfile
 import torch
 from datasets import load_from_disk
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModelForCausalLM
+from trl import SFTConfig, SFTTrainer
 
-from config import DATA_DIR, MODEL_NAME, PAD_TOKEN_ID
-from data.collator import AssistantOnlyDataCollator
+from config import (
+    ASSISTANT_ONLY_LOSS,
+    DATA_DIR,
+    ENABLE_THINKING,
+    MAX_LENGTH,
+    MODEL_NAME,
+    PAD_TO_MULTIPLE_OF,
+    PAD_TOKEN_ID,
+    PRECISION,
+)
+from data.validate_dataset import ensure_conversational_dataset, load_tokenizer
+from training.engine import _resolve_chat_template_kwargs, resolve_precision
 
 
 def run_smoke_test(model_name=MODEL_NAME, data_dir=DATA_DIR, sample_count=1):
     if not torch.cuda.is_available():
-        raise RuntimeError("The notebook smoke test requires a CUDA GPU.")
+        raise RuntimeError("The smoke test requires a CUDA GPU.")
 
     gc.collect()
     torch.cuda.empty_cache()
     device = torch.device("cuda:0")
     print("Device:", device)
 
-    tokenizer = AutoTokenizer.from_pretrained(model_name)
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
-    if tokenizer.pad_token_id != PAD_TOKEN_ID:
-        raise ValueError(
-            f"Unexpected PAD token ID: {tokenizer.pad_token_id}. "
-            f"Expected {PAD_TOKEN_ID}. Set QWEN_PAD_TOKEN_ID if appropriate."
-        )
+    tokenizer = load_tokenizer(model_name, expected_pad_token_id=PAD_TOKEN_ID)
+
+    use_fp16, use_bf16, _ = resolve_precision(PRECISION)
+    model_dtype = (
+        torch.bfloat16
+        if use_bf16
+        else (torch.float16 if use_fp16 else torch.float32)
+    )
 
     model = AutoModelForCausalLM.from_pretrained(
         model_name,
-        torch_dtype=torch.float16,
+        dtype=model_dtype,
         low_cpu_mem_usage=True,
         use_safetensors=True,
     ).to(device)
@@ -38,19 +50,63 @@ def run_smoke_test(model_name=MODEL_NAME, data_dir=DATA_DIR, sample_count=1):
 
     dataset = load_from_disk(data_dir)
     train_dataset = dataset["train"] if "train" in dataset else dataset
-    features = [train_dataset[i] for i in range(sample_count)]
-    data_collator = AssistantOnlyDataCollator(tokenizer)
-    batch = {key: value.to(device) for key, value in data_collator(features).items()}
+    subset = ensure_conversational_dataset(
+        train_dataset.select(range(sample_count)), "Smoke test", verbose=False
+    )
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        sft_config = SFTConfig(
+            output_dir=tmp_dir,
+            per_device_train_batch_size=sample_count,
+            max_length=MAX_LENGTH,
+            packing=False,
+            assistant_only_loss=ASSISTANT_ONLY_LOSS,
+            pad_to_multiple_of=PAD_TO_MULTIPLE_OF,
+            **_resolve_chat_template_kwargs(ENABLE_THINKING),
+            eval_strategy="no",
+            save_strategy="no",
+            logging_strategy="no",
+            report_to="none",
+            fp16=False,
+            bf16=False,
+            remove_unused_columns=True,
+        )
+        trainer = SFTTrainer(
+            model=model,
+            args=sft_config,
+            train_dataset=subset,
+            processing_class=tokenizer,
+        )
+        batch = {
+            key: value.to(device)
+            for key, value in next(iter(trainer.get_train_dataloader())).items()
+            if isinstance(value, torch.Tensor)
+        }
 
     for key, value in batch.items():
         print(key, value.shape, value.dtype)
 
+    if ASSISTANT_ONLY_LOSS:
+        labels = batch["labels"]
+        masked_count = int((labels == -100).sum().item())
+        supervised_count = int((labels != -100).sum().item())
+        print(f"Labels: masked={masked_count}, supervised={supervised_count}")
+        assert masked_count > 0, "Expected non-assistant tokens to be masked to -100!"
+        assert supervised_count > 0, "Expected supervised assistant tokens!"
+
     model.zero_grad(set_to_none=True)
-    with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=True):
+    with torch.autocast(
+        device_type="cuda",
+        dtype=model_dtype,
+        enabled=(use_fp16 or use_bf16),
+    ):
         outputs = model(**batch)
     loss = outputs.loss
     print("Forward loss:", loss.item())
-    print("Logits shape:", outputs.logits.shape)
+    if outputs.logits is not None:
+        print("Logits shape:", outputs.logits.shape)
+    else:
+        print("Logits shape: omitted (fused loss)")
     assert torch.isfinite(loss), "Forward loss is NaN or Inf!"
     print("Forward pass: PASSED")
 
@@ -63,7 +119,7 @@ def run_smoke_test(model_name=MODEL_NAME, data_dir=DATA_DIR, sample_count=1):
             grad_parameter_count += 1
             if parameter.grad is not None:
                 parameters_with_grad += 1
-                grad_norm = parameter.grad.detach().float().norm(2).item()
+                grad_norm = parameter.grad.detach().norm(2, dtype=torch.float32).item()
                 total_grad_norm_sq += grad_norm ** 2
 
     total_grad_norm = total_grad_norm_sq ** 0.5
@@ -76,7 +132,7 @@ def run_smoke_test(model_name=MODEL_NAME, data_dir=DATA_DIR, sample_count=1):
     print("Backward pass: PASSED")
 
     model.zero_grad(set_to_none=True)
-    del outputs, loss, batch, features, model
+    del outputs, loss, batch, subset, trainer, model
     gc.collect()
     torch.cuda.empty_cache()
     print("Validation cleanup completed.")

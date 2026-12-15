@@ -1,6 +1,10 @@
-"""Top-level entry point for automatic GPU-count-based training selection."""
+"""Top-level entry point for single-GPU fine-tuning."""
 
-from training.dispatch import main
+from training.engine import run_training
+
+
+def main():
+    run_training()
 
 
 if __name__ == "__main__":

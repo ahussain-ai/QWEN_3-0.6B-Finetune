@@ -1,0 +1,145 @@
+"""Unit tests for ai4bharat/indic-align low-disk Parquet streaming loader."""
+
+from pathlib import Path
+import tempfile
+import unittest
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from data.indic_align import (
+    interactions_to_messages,
+    is_indic_align_source,
+    load_indic_align_dataset,
+    normalize_indic_align_configs,
+    resolve_wide_language_columns,
+)
+from data.selection import filter_and_sample_by_language_and_category
+
+
+class IndicAlignLoaderTests(unittest.TestCase):
+    def test_source_detection_and_config_normalization(self):
+        self.assertTrue(is_indic_align_source("ai4bharat/indic-align"))
+        self.assertTrue(is_indic_align_source("hf://datasets/ai4bharat/indic-align/"))
+        self.assertFalse(is_indic_align_source("adityabanerjee13/indic-sft-mini"))
+
+        cfgs = normalize_indic_align_configs("dolly_t, wiki_chat, Dolly_T")
+        self.assertEqual(cfgs, ["Dolly_T", "Wiki_Chat"])
+        with self.assertRaises(ValueError):
+            normalize_indic_align_configs("NonExistentConfig")
+
+    def test_interactions_to_messages_variants(self):
+        # 2D pairs (Dolly_T / Wiki_Chat / ...)
+        msgs_2d = interactions_to_messages([
+            ["प्रश्न 1", "उत्तर 1"],
+            ["प्रश्न 2", "उत्तर 2"],
+        ])
+        self.assertEqual(len(msgs_2d), 4)
+        self.assertEqual([m["role"] for m in msgs_2d], ["user", "assistant", "user", "assistant"])
+
+        # 1D flat interactions (IndoWordNet)
+        msgs_1d = interactions_to_messages(["प्रश्न", "उत्तर"])
+        self.assertEqual(len(msgs_1d), 2)
+        self.assertEqual(msgs_1d[1]["content"], "उत्तर")
+
+        # Invalid/empty cases
+        self.assertIsNone(interactions_to_messages(None))
+        self.assertIsNone(interactions_to_messages([["प्रश्न", "   "]]))
+        self.assertIsNone(interactions_to_messages(["dangling"]))
+
+    def test_flores_column_resolution(self):
+        cols = ["doc_id", "eng_Latn", "hin_Deva", "hin_Latn", "ben_Beng", "ory_Orya", "pan_Guru"]
+        native_only = resolve_wide_language_columns(cols, languages=["hi", "bn"], include_romanized=False)
+        self.assertEqual(native_only, {"hin_Deva": "hi", "ben_Beng": "bn"})
+
+        with_rom = resolve_wide_language_columns(cols, languages=["hi"], include_romanized=True)
+        self.assertEqual(with_rom, {"hin_Deva": "hi", "hin_Latn": "hi"})
+
+    def test_streaming_parquet_loader_early_stops_and_filters(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+
+            # 1) Wide parallel Dolly_T parquet
+            dolly_path = tmp / "dolly.parquet"
+            dolly_tbl = pa.table({
+                "doc_id": ["d0", "d1", "d2", "d3"],
+                "hin_Deva": [
+                    [[f"हिंदी प्रश्न {i}", f"हिंदी उत्तर {i}"]] for i in range(4)
+                ],
+                "ben_Beng": [
+                    [[f"বাংলা প্রশ্ন {i}", f"বাংলা উত্তর {i}"]] for i in range(4)
+                ],
+                "ory_Orya": [
+                    [[f"ଓଡ଼ିଆ {i}", f"ଉତ୍ତର {i}"]] for i in range(4)
+                ],
+            })
+            pq.write_table(dolly_tbl, str(dolly_path))
+
+            # 2) Multi-shard Wiki_Chat (shard 1 should NEVER be needed when cap is small)
+            wiki_0 = tmp / "wiki_0.parquet"
+            wiki_1 = tmp / "wiki_1.parquet"
+            pq.write_table(
+                pa.table({
+                    "doc_id": [f"w0_{i}" for i in range(6)],
+                    "hin_Deva": [[[f"विकि {i}", f"उत्तर {i}"]] for i in range(6)],
+                    "ben_Beng": [[[f"উইকি {i}", f"উত্তর {i}"]] for i in range(6)],
+                }),
+                str(wiki_0),
+            )
+            pq.write_table(
+                pa.table({
+                    "doc_id": ["bad_row"],
+                    "hin_Deva": [[["should not reach", "bad"]]],
+                    "ben_Beng": [[["should not reach", "bad"]]],
+                }),
+                str(wiki_1),
+            )
+
+            # 3) Row-oriented IndoWordNet
+            iwn_path = tmp / "iwn.parquet"
+            pq.write_table(
+                pa.table({
+                    "id": ["i0", "i1", "i2", "i3"],
+                    "language": ["hi", "pa", "bn", "hi"],
+                    "interactions": [
+                        ["शब्द 1", "अर्थ 1"],
+                        ["ਪੰਜਾਬੀ", "ਅਰਥ"],
+                        ["শব্দ ২", "অর্থ ২"],
+                        ["शब्द 3", "अर्थ 3"],
+                    ],
+                }),
+                str(iwn_path),
+            )
+
+            ds = load_indic_align_dataset(
+                configs=["Dolly_T", "Wiki_Chat", "IndoWordNet"],
+                languages=["hi", "bn"],
+                samples_per_lang_cat={"hi": {"Dolly_T": 2, "Wiki_Chat": 2, "IndoWordNet": 1}, "bn": 4},
+                buffer_multiplier=1.0,
+                batch_size=2,
+                shard_map_override={
+                    "Dolly_T": [str(dolly_path)],
+                    "Wiki_Chat": [str(wiki_0), str(wiki_1)],
+                    "IndoWordNet": [str(iwn_path)],
+                },
+            )
+
+            self.assertEqual(set(ds.column_names), {"messages", "language", "category"})
+            # 'pa' and 'ory_Orya' must be excluded; wiki_1 ('should not reach') must not be read for hi/bn
+            self.assertEqual(set(ds["language"]), {"hi", "bn"})
+            all_text = " ".join(m["content"] for msgs in ds["messages"] for m in msgs)
+            self.assertNotIn("should not reach", all_text)
+
+            # Feeds seamlessly into filter_and_sample_by_language_and_category
+            sampled, stats = filter_and_sample_by_language_and_category(
+                ds,
+                languages=["hi", "bn"],
+                samples_per_lang_cat={"hi": {"Dolly_T": 2, "Wiki_Chat": 2, "IndoWordNet": 1}, "bn": 4},
+                seed=42,
+            )
+            self.assertEqual(stats["after_language_filter"], len(ds))
+            self.assertGreaterEqual(len(sampled), 7)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

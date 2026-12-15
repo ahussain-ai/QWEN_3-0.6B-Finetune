@@ -1,0 +1,6 @@
+{
+  "languages": ["bn", "gu", "hi", "kn", "ml", "mr", "ta", "te"],
+  "language_column": "language",
+  "category_column": "source",
+  "samples_per_language_per_category": 4000
+}

@@ -3,6 +3,7 @@ __pycache__/*
 
 
 # Dataset artifacts
+data/cache/
 data/**/*.arrow
 data/**/dataset_info.json
 data/**/state.json

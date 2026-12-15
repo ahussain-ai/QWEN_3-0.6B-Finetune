@@ -1,36 +1,111 @@
-# Qwen3-0.6B assistant-only fine-tuning
+# Qwen3-1.7B Assistant-Only Fine-Tuning
 
-This is a Kaggle-independent extraction of the two supplied notebooks. The original notebooks are retained unchanged under `notebooks/` as an archive so their markdown, experiments, and commented-out cells are not lost.
+Single-GPU supervised fine-tuning (SFT) pipeline for Qwen3 models (default: `Qwen/Qwen3-1.7B`) on Indic instruction data using TRL `SFTTrainer` (`assistant_only_loss=True`), with optional English replay mixing to mitigate catastrophic forgetting, early stopping, checkpoint resume, and persistent evaluation metrics.
 
 ## Project layout
 
 ```text
 qwen3_finetuning/
+├── __init__.py
+├── .gitignore
 ├── config.py
+├── dataset_config.example.json
 ├── main.py
+├── README.md
 ├── requirements.txt
+├── data/
+│   ├── __init__.py
+│   ├── english_replay.py
+│   ├── indic_align.py
+│   ├── prepare_dataset.py
+│   ├── selection.py
+│   └── validate_dataset.py
 ├── environment/
+│   ├── __init__.py
 │   ├── dependencies.py
 │   └── environment.py
-├── data/
-│   ├── assistant_masking.py
-│   ├── collator.py
-│   ├── dataset_storage.py
-│   ├── prepare_dataset.py
-│   └── validate_dataset.py
+├── evaluation/
+│   ├── __init__.py
+│   ├── compare.py
+│   ├── evaluator.py
+│   └── metrics.py
 ├── hardware/
-│   ├── distributed_check.py
-│   ├── gpu_info.py
+│   ├── __init__.py
 │   └── smoke_test.py
+├── tests/
+│   ├── test_english_replay.py
+│   └── test_evaluation_and_dataset_config.py
 ├── training/
-│   ├── dispatch.py
+│   ├── __init__.py
 │   ├── engine.py
-│   ├── train_fsdp2.py
-│   └── train_single_gpu.py
+│   └── replay_sampler.py
 └── notebooks/
     ├── qwen3-0-6b-sft-v2.ipynb
     └── qwen3-0-6b-sft-v2v2.ipynb
 ```
+
+## Detailed file reference
+
+### Root files
+
+- **`config.py`**: Central configuration module. Defines all default paths, dataset selection & replay options, model hyperparameters, precision, validation sampling, checkpointing, early stopping, and standalone evaluation parameters. Every setting can be overridden via `QWEN_*` environment variables (boolean flags are parsed with `_env_bool`, accepting `1`, `true`, `yes`, `on`). Running `python config.py` prints all active configuration values.
+- **`dataset_config.example.json`**: Example JSON dataset selection config defining `languages`, `language_column`, `category_column`, and `samples_per_language_per_category`. Pass via `--dataset-config` or `QWEN_DATASET_CONFIG_FILE`.
+- **`main.py`**: Top-level entry point for training. Invokes `training.engine.run_training()`.
+- **`requirements.txt`**: Python dependency list (`torch==2.14.1+cu130` with the PyTorch CUDA 13.0 index, `transformers`, `datasets`, `accelerate`, `trl>=0.17.0`, `pyarrow>=19,<24`, `numpy`, `pandas`, `tqdm`).
+- **`__init__.py`**: Marks the repository root as a Python package.
+- **`.gitignore`**: Excludes caches, virtual environments, checkpoints, and generated output artifacts from Git.
+
+### `environment/`
+
+- **`environment/dependencies.py`**: Verifies that all required runtime packages (`torch`, `transformers`, `datasets`, `accelerate`, `trl`, `pyarrow`, `numpy`, `pandas`, `tqdm`) can be imported and prints their installed versions via `check_modules()`. Exits with a non-zero status if any required package is missing.
+- **`environment/environment.py`**: Reports Python version, OS platform, PyTorch version, CUDA availability/runtime version, visible GPU count, and each GPU's name, VRAM (GiB), and compute capability.
+
+### `data/`
+
+- **`data/english_replay.py`**: Loads, inspects, normalizes, filters, deduplicates, Qwen3-formats, and samples the English replay dataset (default `declare-lab/flan-mini`, with automatic parquet shard fallback when dataset-card YAML metadata fails `datasets` validation). Logs sample counts before/after schema validation, English-only filtering, code-heavy exclusion, suitability filtering, intra/cross-dataset deduplication, and `MAX_LENGTH` + assistant-mask filtering, then saves the curated English replay pool separately to `ENGLISH_OUTPUT_DIR`.
+- **`data/indic_align.py`**: Low-disk streaming loader (`load_indic_align_dataset()`) for the full multi-config `ai4bharat/indic-align` repository. Uses `HfFileSystem` + `pyarrow.parquet.ParquetFile` column projection to stream only the requested Flores-200 native language columns (e.g. `ben_Beng`, `hin_Deva`) and stops early once buffered per-`(language, config)` targets are reached—avoiding downloading the 28 GB repo to disk. Converts wide `[[user, assistant], ...]` pairs and `IndoWordNet`/`Anudesh` `interactions` into standard `messages`.
+- **`data/prepare_dataset.py`**: End-to-end dataset builder that writes the merged `DatasetDict` and `dataset_summary.json` to `DATA_DIR`:
+  1. **Indic loading & language/category selection**: Reloads `INDIC_DATA_DIR` if present (filtering/capping splits when selection rules are active) or loads `DATASET_SOURCE` (`indicalign_sft_80k.jsonl`), filters to `INDIC_LANGUAGES` (default: 8 IndicAlign languages excluding `pa` and `or`), and applies `SAMPLES_PER_LANGUAGE_PER_CATEGORY` before splitting.
+  2. **Per-language stratified 90/5/5 split & length filtering**: Splits each language 90/5/5 into `train`/`validation`/`test` (`_split_90_5_5()`), normalizes schemas to `messages`, computes Qwen3 token lengths and assistant-only supervised token counts, drops empty-assistant or `> MAX_LENGTH` (`512`) rows, and preserves `language` and `category` metadata.
+  3. **English replay curation & deduplication**: When `ENGLISH_DATASET_SOURCE` is set and `ENGLISH_REPLAY_RATIO > 0`, collects canonical SHA-256 fingerprints across all Indic splits and calls `prepare_english_replay_dataset()` (`ENGLISH_OUTPUT_DIR`) to curate up to `ENGLISH_MAX_SAMPLES` (`10,000`) `train` examples plus a disjoint `500`-row `test_english` holdout.
+  4. **Supervised-token ratio calibration & isolated merge**: Selects an English `train` prefix matching $T_{\text{en}}^{\text{target}} = T_{\text{indic}} \cdot \frac{r}{1 - r}$ (`r = 0.25` default), merges and shuffles **only `train`** (tagging `domain="indic"`/`"english"`), keeps `validation` and `test` 100% Indic-only, and attaches `test_english` separately.
+  5. **Clean disk write**: Removes stale split folders and `dataset_dict.json` before saving the new `DatasetDict` and `dataset_summary.json`.
+- **`data/selection.py`**: Configurable language filtering (defaulting to the 8 IndicAlign languages excluding `pa` and `or`) and deterministic per-`(language, category)` sample allocation supporting language totals with even water-filling across categories, percentage targets (`"50%"` / `0.5`), and explicit per-category caps (`load_dataset_selection_config()`, `filter_and_sample_by_language_and_category()`, `allocate_language_category_quotas()`).
+- **`data/validate_dataset.py`**: Provides shared conversational dataset, Qwen3 assistant-only masking (`build_assistant_only_labels()`, `compute_batch_token_stats()`), and tokenizer utilities alongside a CLI validator (`python -m data.validate_dataset`):
+  - `count_non_empty_assistant_turns()` / `has_non_empty_assistant()`: Validates conversation turn structure and non-empty assistant content.
+  - `ensure_conversational_dataset()`: Ensures only the `messages` column is passed to `SFTTrainer` (stripping metadata or legacy pre-tokenized columns).
+  - `load_tokenizer()`: Loads `AutoTokenizer`, sets `pad_token = eos_token` if missing, and verifies `pad_token_id` matches `PAD_TOKEN_ID`.
+  - `validate_dataset()`: Checks all splits in `DATA_DIR` are non-empty, contain `messages`, and have no empty-assistant rows.
+
+### `hardware/`
+
+- **`hardware/smoke_test.py`**: Pre-flight CUDA sanity check (`run_smoke_test()`). Loads the tokenizer and model using the configured precision (`PRECISION`), formats `sample_count` training examples through `SFTConfig` + `SFTTrainer` (with `assistant_only_loss` and `_resolve_chat_template_kwargs()`), verifies that both masked (`-100`) and supervised (`!= -100`) label tokens exist, runs one forward/backward pass under `torch.autocast`, and asserts finite loss and finite non-zero gradients.
+
+### `training/`
+
+- **`training/replay_sampler.py`**: Provides `InterleavedReplaySampler` (epoch-deterministic Bresenham interleaving of Indic and English indices so every training window/partial epoch respects the calibrated replay ratio without dropping or duplicating examples) and `summarize_replay_split()`.
+- **`training/engine.py`**: Core single-GPU training and evaluation pipeline (`run_training()`).
+  - **Precision & warmup compatibility**: `resolve_precision()` resolves `auto` (`bf16` when supported by CUDA, else `fp16`), `bf16`, `fp16`, or `fp32`. `_resolve_warmup_kwargs()` applies `WARMUP_RATIO` (default `0.06`) or explicit `WARMUP_STEPS` across both Transformers v4 and v5 `SFTConfig` schemas.
+  - **Dataset loading & validation subsampling**: Loads `train`, `validation`, `test`, and optional `test_english`, logs the actual English replay supervised-token share, and strips non-`messages` columns via `ensure_conversational_dataset()`. Deterministically subsamples `validation` during training via `_subsample_validation_dataset()` (`EVAL_MAX_SAMPLES`, `EVAL_SAMPLE_RATIO`, `EVAL_SAMPLE_SEED`) while keeping test splits intact. Runs `validate_dataset()` when `VALIDATE_DATASET=True`.
+  - **Training & early stopping**: Uses `ReplayRatioSFTTrainer` (wrapping `SFTTrainer` with `InterleavedReplaySampler` when `ENGLISH_REPLAY_ENFORCE_SAMPLER=true` and `PACKING=false`), configures `SFTConfig` (`max_length`, `packing`, `assistant_only_loss`, `pad_to_multiple_of`, `_resolve_chat_template_kwargs(ENABLE_THINKING)`, `gradient_checkpointing` with `use_reentrant=False`, cosine LR schedule, `load_best_model_at_end`, `metric_for_best_model="eval_loss"`), attaches `EarlyStoppingCallback` when `EARLY_STOPPING_PATIENCE > 0`, and verifies TRL assistant-only `labels` (or `assistant_masks`) on sample `0`.
+  - **Resume, metrics & saving**: `_resolve_resume_checkpoint()` supports fresh runs, `auto` (resuming from the latest checkpoint in `OUTPUT_DIR`), or an explicit checkpoint path. Persists `train_results.json`, `trainer_state.json`, `test_results.json`, optional `test_english_results.json`, and `all_results.json` to `OUTPUT_DIR`, copies them alongside the best/final model and tokenizer in `FINAL_DIR`, and logs peak CUDA memory usage.
+
+### `evaluation/`
+
+- **`evaluation/metrics.py`**: Perplexity, shifted next-token accuracy, ROUGE-L F1, unigram token F1, character 4-gram F1 (chrF-style for Indic scripts), and distinct 3-gram diversity.
+- **`evaluation/evaluator.py`**: Sequential single-model evaluator (`evaluate_model_on_splits()`) computing assistant-only loss, perplexity, token accuracy, and stratified generation quality across `overall`, `by_language`, `by_category`, and `by_language_category`, then freeing CUDA memory.
+- **`evaluation/compare.py`**: Standalone CLI and API (`python -m evaluation.compare`) evaluating the trained checkpoint against its base model (with optional `--base-results` caching or `--trained-only` mode) and writing `base_results.json`, `trained_results.json`, `comparison_summary.json`, `comparison_report.md`, and `side_by_side_samples.jsonl`.
+
+### `tests/`
+
+- **`tests/test_english_replay.py`**: Unit and integration tests covering English normalization, filtering, Qwen3 assistant-only masking, deduplication, supervised-token ratio calibration, `InterleavedReplaySampler`, and `ReplayRatioSFTTrainer` consumption.
+- **`tests/test_evaluation_and_dataset_config.py`**: Unit and end-to-end tests covering `QWEN_*` config overrides, `dataset_config.json` precedence, even/weighted water-filling and percentage sampling, metadata preservation, evaluation metrics, and sequential tiny-`Qwen3ForCausalLM` base-vs-trained comparison.
+
+### `notebooks/`
+
+- **`notebooks/qwen3-0-6b-sft-v2.ipynb`** & **`notebooks/qwen3-0-6b-sft-v2v2.ipynb`**: Original archived Kaggle notebooks preserved unchanged for historical reference.
+
+---
 
 ## Setup
 
@@ -48,77 +123,118 @@ python -m environment.dependencies
 python -m environment.environment
 ```
 
-Install a PyTorch build appropriate for the host's CUDA driver/runtime if the default `torch` wheel is not suitable.
+Install a PyTorch build appropriate for your host's CUDA driver/runtime if the CUDA 13.0 wheel in `requirements.txt` does not match your node.
 
 ## Dataset workflow
 
-Prepare the source dataset, build assistant-only labels in batches, filter to the configured maximum length, and save a `DatasetDict`:
+Prepare the source dataset, normalize to conversational `messages`, filter empty assistant turns and over-length sequences, and save the `DatasetDict`:
 
 ```bash
+# Indic + English replay (default: declare-lab/flan-mini, 10,000 pool, 25% supervised-token share)
 python -m data.prepare_dataset
+
+# Custom English replay sample count and supervised-token ratio without code edits
+python -m data.prepare_dataset --english-max-samples 10000 --english-ratio 0.25 --english-sampling-strategy stratified
+
+# Indic-only (disable English replay)
+python -m data.prepare_dataset --english-source "" --english-ratio 0
+
+# Indic + English replay with a JSON dataset selection config (languages + per-language/category caps)
+python -m data.prepare_dataset --dataset-config dataset_config.example.json
+
+# Or specify languages and per-language totals / percentages / category caps directly via CLI
+python -m data.prepare_dataset --languages hi,bn,ta --samples-per-lang-cat 10000
+
+# Stream full ai4bharat/indic-align without downloading all 28 GB (only requested languages + buffered caps)
+python -m data.prepare_dataset \
+  --source ai4bharat/indic-align \
+  --indic-data-dir "" \
+  --samples-per-lang-cat 4000 \
+  --dataset-configs Dolly_T,Indic_ShareLlama,OpenAssistant_T,WikiHow,Wiki_Conv,Wiki_Chat
+
+# Validate saved splits
 python -m data.validate_dataset
-python -m data.dataset_storage
+
+# Run unit tests
+python -m unittest tests.test_english_replay tests.test_evaluation_and_dataset_config -v
 ```
 
-The default source remains the Hugging Face JSONL dataset referenced in the notebook. Override it and the output location without editing source code:
+### Complete Dataset Processing Pipeline
+
+1. **Configuration resolution** (`load_dataset_selection_config()`): Precedence is **CLI args > JSON config file (`--dataset-config` / `QWEN_DATASET_CONFIG_FILE`) > `config.py` / `QWEN_*` defaults**.
+2. **Indic language filtering & category sampling** (`filter_and_sample_by_language_and_category()`): Filters raw Indic data to `INDIC_LANGUAGES` (default `bn,gu,hi,kn,ml,mr,ta,te`, excluding `pa` and `or`; use `all` or `*` for all languages), then applies `SAMPLES_PER_LANGUAGE_PER_CATEGORY`:
+   - Integer (e.g. `4000` or `{"hi": 4000}`): total budget per language distributed evenly across categories via water-filling (shortfalls in smaller categories are redistributed across the rest).
+   - Percentage/ratio (e.g. `"50%"` or `0.5`): percentage of each language's available rows, distributed evenly across its categories.
+   - Weighted split (e.g. `{"ta": {"total": 6000, "chat": "50%", "instruction": "30%", "howto": "20%"}}`): weighted water-filling across categories.
+   - Direct category caps (e.g. `{"*": {"*": 500}}`): caps each `(language, category)` group directly.
+3. **Per-language stratified 90/5/5 split & length filter** (`_split_90_5_5()` + `_prepare_splits()`): Splits each language 90% `train` / 5% `validation` / 5% `test`, normalizes conversations to `messages`, drops rows with empty assistant turns or Qwen3 length `> MAX_LENGTH` (`512`), and preserves `language`, `category`, `total_tokens`, and `supervised_tokens`.
+4. **English replay curation & cross-split deduplication** (`prepare_english_replay_dataset()`): Cleans `declare-lab/flan-mini` (schema validation, English-only, non-code, suitability, deduplication against all Indic splits, Qwen3 `<= 512` token filter) and creates a `10,000`-row stratified `train` pool plus a disjoint `500`-row `test_english` split.
+5. **Supervised-token ratio mixing & isolation** (`select_english_by_supervised_tokens()` + `InterleavedReplaySampler`):
+   - Selects an English `train` prefix matching $T_{\text{en}}^{\text{target}} = T_{\text{indic}} \cdot \frac{r}{1 - r}$ (`r = ENGLISH_REPLAY_RATIO`, default `0.25`) using Qwen3 assistant-only token counts.
+   - Merges and shuffles **only `train`** (`Indic + English`); `validation` and `test` remain **100% IndicAlign-only**, and `test_english` remains **100% English-only**.
+   - During training, `ReplayRatioSFTTrainer` attaches `InterleavedReplaySampler` so every epoch visits each example once while interleaving Indic and English indices across batches at the calibrated ratio. `ensure_conversational_dataset()` strips metadata columns (`domain`, `language`, `category`, `total_tokens`, `supervised_tokens`) before `SFTTrainer`, while keeping them on disk for `evaluation.compare`.
+
+Override dataset paths or options with environment variables without editing source code:
 
 ```bash
 # Linux/macOS
 export QWEN_DATASET_SOURCE='hf://datasets/adityabanerjee13/indic-sft-mini/indicalign_sft_80k.jsonl'
-export QWEN_DATA_DIR='./data/indic_sft_assistant_only'
+export QWEN_DATA_DIR='./data/indic_sft_with_english_replay'
 
 # Windows PowerShell
 $env:QWEN_DATASET_SOURCE='hf://datasets/adityabanerjee13/indic-sft-mini/indicalign_sft_80k.jsonl'
-$env:QWEN_DATA_DIR='.\data\indic_sft_assistant_only'
+$env:QWEN_DATA_DIR='.\data\indic_sft_with_english_replay'
 ```
-
-The saved directory contains `train/`, `validation/`, and `test/` splits.
 
 ## Hardware checks
 
 ```bash
-python -m hardware.gpu_info
-python -m hardware.distributed_check
-python -m hardware.smoke_test --model-name Qwen/Qwen3-0.6B --data-dir ./data/indic_sft_assistant_only
+python -m environment.environment
+python -m hardware.smoke_test --model-name Qwen/Qwen3-1.7B --data-dir ./data/indic_sft_with_english_replay
 ```
-
-The smoke test runs one batch through a forward and backward pass and checks finite loss and gradients. The source notebooks did not contain a separate GPU stress-test implementation, so none has been invented here.
 
 ## Training
 
-Set model/data/output locations and any hyperparameter overrides through environment variables listed in `config.py`. Then run:
+Set model/data/output locations and any hyperparameter overrides through environment variables listed in `config.py`, then run on a single CUDA GPU:
 
 ```bash
 python main.py
 ```
 
-`main.py` detects visible CUDA devices:
-
-- one GPU: launches `training.train_single_gpu`;
-- two or more GPUs: launches `torchrun` with `training.train_fsdp2` and FSDP2.
-
-The paths can also be launched explicitly:
+Common batch-job overrides:
 
 ```bash
-python -m training.train_single_gpu
-python -m torch.distributed.run --standalone --nnodes=1 --nproc_per_node=2 -m training.train_fsdp2
+# Subsample validation to 500 fixed examples every 250 steps, enable auto-resume, train up to 2 epochs
+QWEN_NUM_EPOCHS=2 \
+QWEN_EVAL_STEPS=250 \
+QWEN_EVAL_MAX_SAMPLES=500 \
+QWEN_RESUME_FROM_CHECKPOINT=auto \
+python main.py
 ```
 
-Do not launch `train_fsdp2` directly with ordinary `python`; it needs a `torchrun`/distributed environment. The dispatcher is the recommended entry point.
+## Evaluation & Base-Model Comparison
 
-## Central configuration
+Run standalone evaluation comparing the fine-tuned model (`FINAL_DIR`) against the base model (`MODEL_NAME`) on `test` and `test_english`:
 
-`config.py` is the single source of defaults. Supported environment variables include:
+```bash
+python -m evaluation.compare \
+  --base-model Qwen/Qwen3-1.7B \
+  --trained-model ./outputs/qwen3-1.7b-indic-final \
+  --data-dir ./data/indic_sft_with_english_replay \
+  --output-dir ./outputs/eval_comparison
+```
 
-- Paths/model: `QWEN_MODEL_NAME`, `QWEN_DATASET_SOURCE`, `QWEN_DATA_DIR`, `QWEN_OUTPUT_DIR`, `QWEN_FINAL_DIR`
-- Data: `QWEN_MAX_LENGTH`, `QWEN_DATASET_MAP_BATCH_SIZE`, `QWEN_SPLIT_SEED`
-- Training: `QWEN_NUM_EPOCHS`, `QWEN_SEED`, `QWEN_RESUME_FROM_CHECKPOINT` (`auto` or checkpoint path), `QWEN_PER_DEVICE_BATCH_SIZE`, `QWEN_PER_DEVICE_EVAL_BATCH_SIZE`, `QWEN_GRADIENT_ACCUMULATION_STEPS`, `QWEN_LEARNING_RATE`, `QWEN_WEIGHT_DECAY`, `QWEN_WARMUP_RATIO` (used by default), `QWEN_WARMUP_STEPS` (overrides ratio if set), `QWEN_PRECISION` (`auto`, `bf16`, `fp16`, or `fp32`), `QWEN_VALIDATE_DATASET`, `QWEN_MAX_GRAD_NORM`, `QWEN_EVAL_STEPS`, `QWEN_SAVE_STEPS` (defaults to `QWEN_EVAL_STEPS`), `QWEN_LOGGING_STEPS`, `QWEN_SAVE_TOTAL_LIMIT`
-- Early stopping: `QWEN_EARLY_STOPPING_PATIENCE` (`0` disables early stopping), `QWEN_EARLY_STOPPING_THRESHOLD`, `QWEN_LOAD_BEST_MODEL_AT_END`
-- Padding: `QWEN_PAD_TOKEN_ID`, `QWEN_PAD_TO_MULTIPLE_OF`
+Reuse a cached base evaluation across multiple checkpoints with `--base-results ./outputs/eval_comparison/base_results.json`, or run automatically at the end of `main.py` by setting `QWEN_EVAL_COMPARE_BASE=true`.
 
-## Notes
+## Central configuration (`config.py`)
 
-- The scripts do not read `/kaggle/input`, write to `/kaggle/working`, invoke `kagglehub`, or require Kaggle notebook magics.
-- The original checkpoint-copy/upload experiments and all commented-out notebook cells remain in the archived `.ipynb` files.
-- The single-GPU trainer is the same Trainer-based training configuration without FSDP2. The distributed path retains the notebook's FSDP2 wrapping and activation-checkpointing configuration.
-- No stress-test implementation was present in the source notebooks.
+| Group | Environment Variables & Defaults |
+| :--- | :--- |
+| **Model & Paths** | `QWEN_MODEL_NAME` (`Qwen/Qwen3-1.7B`), `QWEN_INDIC_DATA_DIR` (`./data/indic_sft_assistant_only`), `QWEN_DATA_DIR` (`./data/indic_sft_with_english_replay`), `QWEN_ENGLISH_OUTPUT_DIR` (`./data/english_replay_flan_mini`), `QWEN_ENGLISH_DATASET_CACHE_DIR` (`./data/cache`), `QWEN_OUTPUT_DIR` (`./outputs/qwen3-1.7b-indic`), `QWEN_FINAL_DIR` (`./outputs/qwen3-1.7b-indic-final`) |
+| **Datasets, Selection & English Replay** | `QWEN_DATASET_SOURCE`, `QWEN_DATASET_CONFIGS` (`None` -> 6 instruct configs on `ai4bharat/indic-align`), `QWEN_DATASET_CONFIG_FILE` (`None`), `QWEN_INDIC_LANGUAGES` (`bn,gu,hi,kn,ml,mr,ta,te`), `QWEN_DATASET_LANGUAGE_COLUMN` (`language`), `QWEN_DATASET_CATEGORY_COLUMN` (`category`), `QWEN_SAMPLES_PER_LANGUAGE_PER_CATEGORY` (`None`), `QWEN_INDIC_ALIGN_STREAM_BUFFER` (`2.5`), `QWEN_INDIC_ALIGN_INCLUDE_ROMANIZED` (`false`), `QWEN_ENGLISH_DATASET_SOURCE` (`declare-lab/flan-mini`), `QWEN_ENGLISH_DATASET_CONFIG` (`None`), `QWEN_ENGLISH_DATASET_SPLIT` (`train`), `QWEN_ENGLISH_MAX_SAMPLES` (`10000`), `QWEN_ENGLISH_SEED` (`42`), `QWEN_ENGLISH_SAMPLING_STRATEGY` (`stratified`), `QWEN_ENGLISH_REPLAY_RATIO` (`0.25`), `QWEN_ENGLISH_REPLAY_RATIO_MODE` (`supervised_tokens`), `QWEN_ENGLISH_REPLAY_ENFORCE_SAMPLER` (`true`), `QWEN_ENGLISH_LOAD_ALL_SHARDS` (`false`) |
+| **Formatting & Packing** | `QWEN_MAX_LENGTH` (`512`), `QWEN_DATASET_MAP_BATCH_SIZE` (`32`), `QWEN_SPLIT_SEED` (`42`), `QWEN_ASSISTANT_ONLY_LOSS` (`true`), `QWEN_ENABLE_THINKING` (`false`), `QWEN_PACKING` (`false`) |
+| **Training & Optimization** | `QWEN_NUM_EPOCHS` (`1`), `QWEN_SEED` (`42`), `QWEN_RESUME_FROM_CHECKPOINT` (`""`), `QWEN_PER_DEVICE_BATCH_SIZE` (`1`), `QWEN_PER_DEVICE_EVAL_BATCH_SIZE` (`1`), `QWEN_GRADIENT_ACCUMULATION_STEPS` (`16`), `QWEN_LEARNING_RATE` (`1e-5`), `QWEN_WEIGHT_DECAY` (`0.01`), `QWEN_WARMUP_RATIO` (`0.06`), `QWEN_WARMUP_STEPS` (unset; overrides ratio), `QWEN_MAX_GRAD_NORM` (`1.0`), `QWEN_PRECISION` (`auto`), `QWEN_GRADIENT_CHECKPOINTING` (`true`) |
+| **Validation & Checkpointing** | `QWEN_VALIDATE_DATASET` (`true`), `QWEN_EVAL_STEPS` (`500`), `QWEN_EVAL_MAX_SAMPLES` (`0` = full split), `QWEN_EVAL_SAMPLE_RATIO` (`1.0`), `QWEN_EVAL_SAMPLE_SEED` (`42`), `QWEN_SAVE_STEPS` (defaults to `EVAL_STEPS`), `QWEN_LOGGING_STEPS` (`10`), `QWEN_SAVE_TOTAL_LIMIT` (`2`) |
+| **Early Stopping** | `QWEN_EARLY_STOPPING_PATIENCE` (`3`; `0` disables), `QWEN_EARLY_STOPPING_THRESHOLD` (`0.0`), `QWEN_LOAD_BEST_MODEL_AT_END` (`true`) |
+| **Evaluation & Comparison** | `QWEN_EVAL_OUTPUT_DIR` (`./outputs/eval_comparison`), `QWEN_EVAL_BASE_MODEL` (`MODEL_NAME`), `QWEN_EVAL_TRAINED_MODEL` (`FINAL_DIR`), `QWEN_EVAL_SPLITS` (`test,test_english`), `QWEN_EVAL_GENERATION_SAMPLES` (`50`), `QWEN_EVAL_MAX_NEW_TOKENS` (`256`), `QWEN_EVAL_TEMPERATURE` (`0.0`), `QWEN_EVAL_TOP_P` (`1.0`), `QWEN_EVAL_COMPARE_BASE` (`false`) |
+| **Padding & Runtime** | `QWEN_PAD_TOKEN_ID` (`151643`), `QWEN_PAD_TO_MULTIPLE_OF` (`8`), `QWEN_DATALOADER_NUM_WORKERS` (`0` on Windows, `2` on POSIX) |

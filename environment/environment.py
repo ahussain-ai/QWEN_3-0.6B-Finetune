@@ -1,4 +1,4 @@
-"""Inspect Python, CUDA, GPU, and distributed runtime availability."""
+"""Inspect Python, CUDA, and GPU runtime availability."""
 
 import platform
 import sys
@@ -17,7 +17,6 @@ def main():
     print("CUDA available:", torch.cuda.is_available())
     print("CUDA runtime:", torch.version.cuda)
     print("GPU count:", torch.cuda.device_count())
-    print("NCCL available:", torch.distributed.is_nccl_available())
 
     for index in range(torch.cuda.device_count()):
         props = torch.cuda.get_device_properties(index)

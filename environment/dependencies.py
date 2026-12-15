@@ -1,19 +1,18 @@
 """Check runtime dependencies without assuming a Kaggle environment."""
 
 import importlib
-import sys
 
 REQUIRED_MODULES = (
     "torch",
     "transformers",
     "datasets",
     "accelerate",
+    "trl",
     "pyarrow",
     "numpy",
     "pandas",
     "tqdm",
 )
-OPTIONAL_MODULES = ("google.cloud.bigquery_storage",)
 
 
 def check_modules():
@@ -25,13 +24,6 @@ def check_modules():
         except Exception as exc:
             failed.append(module_name)
             print(f"[MISSING] {module_name}: {exc}")
-
-    for module_name in OPTIONAL_MODULES:
-        try:
-            importlib.import_module(module_name)
-            print(f"[OK - optional] {module_name}")
-        except Exception:
-            print(f"[OPTIONAL - not installed] {module_name}")
 
     if failed:
         raise SystemExit(
