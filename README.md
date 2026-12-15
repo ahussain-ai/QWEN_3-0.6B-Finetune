@@ -1,6 +1,70 @@
 # Qwen3-1.7B Assistant-Only Fine-Tuning
 
-Single-GPU supervised fine-tuning (SFT) pipeline for Qwen3 models (default: `Qwen/Qwen3-1.7B`) on Indic instruction data using TRL `SFTTrainer` (`assistant_only_loss=True`), with optional English replay mixing to mitigate catastrophic forgetting, early stopping, checkpoint resume, and persistent evaluation metrics.
+Single-GPU supervised fine-tuning (SFT) pipeline for Qwen3 models (default: `Qwen/Qwen3-1.7B`) on Indic instruction data using TRL `SFTTrainer` (`assistant_only_loss=True`), with 25% supervised-token English replay mixing to mitigate catastrophic forgetting, early stopping, checkpoint resume, and standalone base-vs-trained evaluation.
+
+## End-to-End Pipeline Quickstart (Dataset -> Training -> Evaluation)
+
+### Step 1 — Environment setup
+```bash
+git clone https://github.com/ahussain-ai/QWEN_3-0.6B-Finetune.git
+cd QWEN_3-0.6B-Finetune
+
+# On Colab/H100 images where PyTorch+CUDA is already installed:
+pip install -q transformers datasets accelerate "trl>=0.17.0" "pyarrow>=19,<24" numpy pandas tqdm huggingface_hub
+python -m environment.dependencies
+python -m environment.environment
+```
+
+### Step 2 — Prepare & validate dataset (Indic + 25% English replay)
+```bash
+# Option A: Default (indic-sft-mini, 8 Indic languages excluding pa/or, 25% flan-mini replay)
+python -m data.prepare_dataset
+
+# Option B: Full ai4bharat/indic-align (streams only needed languages/shards, no 28 GB download)
+python -m data.prepare_dataset \
+  --source ai4bharat/indic-align \
+  --indic-data-dir "" \
+  --dataset-config dataset_config.example.json \
+  --english-ratio 0.25 \
+  --english-max-samples 35000 \
+  --english-load-all-shards
+
+# Validate splits (train, validation, test, test_english)
+python -m data.validate_dataset
+```
+
+### Step 3 — Pre-flight GPU smoke test
+```bash
+python -m hardware.smoke_test --model-name Qwen/Qwen3-1.7B --data-dir ./data/indic_sft_with_english_replay
+```
+
+### Step 4 — Train on single GPU (H100 / 24GB+)
+```bash
+# Default training run
+python main.py
+
+# Recommended H100 overrides (BF16 auto-enabled; adjust QWEN_MAX_LENGTH if you changed --max-length above)
+QWEN_PER_DEVICE_BATCH_SIZE=8 \
+QWEN_GRADIENT_ACCUMULATION_STEPS=2 \
+QWEN_GRADIENT_CHECKPOINTING=false \
+QWEN_EVAL_STEPS=200 \
+QWEN_SAVE_STEPS=200 \
+python main.py
+```
+
+*(To store data/checkpoints on Google Drive or a custom volume, set `QWEN_DATA_DIR`, `QWEN_OUTPUT_DIR`, `QWEN_FINAL_DIR`, and `QWEN_EVAL_OUTPUT_DIR` before running.)*
+
+### Step 5 — Evaluate trained model & compare with base model
+```bash
+python -m evaluation.compare \
+  --base-model Qwen/Qwen3-1.7B \
+  --trained-model ./outputs/qwen3-1.7b-indic-final \
+  --data-dir ./data/indic_sft_with_english_replay \
+  --output-dir ./outputs/eval_comparison
+```
+This writes `comparison_report.md` (overall, per-language, and per-category tables), `comparison_summary.json`, `base_results.json`, `trained_results.json`, and `side_by_side_samples.jsonl`. Reuse `--base-results ./outputs/eval_comparison/base_results.json` to skip re-evaluating the base model on future checkpoints, or set `QWEN_EVAL_COMPARE_BASE=true` to run this automatically at the end of `main.py`.
+
+---
 
 ## Project layout
 
@@ -156,7 +220,7 @@ python -m data.prepare_dataset \
 python -m data.validate_dataset
 
 # Run unit tests
-python -m unittest tests.test_english_replay tests.test_evaluation_and_dataset_config -v
+python -m unittest tests.test_indic_align tests.test_english_replay tests.test_evaluation_and_dataset_config -v
 ```
 
 ### Complete Dataset Processing Pipeline
