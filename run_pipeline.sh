@@ -49,6 +49,9 @@ FORCE_TRAIN=false
 AUTO_RESUME=true
 DRY_RUN=false
 PYTHON_BIN=""
+PUSH_TO_HUB=""
+PULL_FROM_HUB=""
+HUB_PUBLIC=false
 
 usage() {
   cat <<'EOF'
@@ -96,6 +99,9 @@ Flow & Recovery Controls:
   --force-prep              Rebuild dataset even if --data-dir/dataset_dict.json exists
   --force-train             Retrain even if --final-dir/model.safetensors exists
   --no-resume               Disable auto-resume from latest checkpoint
+  --push-to-hub REPO        Push validated prepared dataset to HF Hub (e.g. user/my-dataset)
+  --pull-from-hub REPO      Pull prepared dataset from HF Hub into --data-dir (skips prep)
+  --hub-public              Push HF dataset repo as public (default: private)
   --python PATH             Python interpreter path (auto-detected if omitted)
   --dry-run                 Print resolved config and commands without executing
   -h, --help                Show this help and exit
@@ -112,8 +118,11 @@ Examples:
   # CPU Colab: prepare and validate dataset only
   bash run_pipeline.sh --dataset-config dataset_config.json --data-only
 
-  # Resume after interruption (auto-skips already-built dataset, resumes checkpoint)
-  bash run_pipeline.sh --dataset-config dataset_config.json --data-dir /workspace/data
+  # Step A (CPU/Colab): prepare once and push to Hugging Face Hub
+  bash run_pipeline.sh --dataset-config dataset_config.json --data-only --push-to-hub user/indic-qwen3-sft
+
+  # Step B (H100): pull prepared dataset from Hub and run smoke test + train + eval
+  bash run_pipeline.sh --pull-from-hub user/indic-qwen3-sft --ckpt-dir /workspace/ckpt
 EOF
 }
 
@@ -160,6 +169,9 @@ while [[ $# -gt 0 ]]; do
     --force-prep) FORCE_PREP=true; shift ;;
     --force-train) FORCE_TRAIN=true; shift ;;
     --no-resume) AUTO_RESUME=false; shift ;;
+    --push-to-hub) require_arg "$1" "${2:-}"; PUSH_TO_HUB="$2"; shift 2 ;;
+    --pull-from-hub) require_arg "$1" "${2:-}"; PULL_FROM_HUB="$2"; shift 2 ;;
+    --hub-public) HUB_PUBLIC=true; shift ;;
     --python) require_arg "$1" "${2:-}"; PYTHON_BIN="$2"; shift 2 ;;
     --dry-run) DRY_RUN=true; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -178,6 +190,11 @@ fi
 
 if [[ -n "$DATASET_CONFIG" && ! -f "$DATASET_CONFIG" ]]; then
   echo "Error: dataset config file not found: $DATASET_CONFIG" >&2
+  exit 1
+fi
+
+if [[ -n "$PUSH_TO_HUB" && -n "$PULL_FROM_HUB" ]]; then
+  echo "Error: --push-to-hub and --pull-from-hub cannot be used together." >&2
   exit 1
 fi
 
@@ -338,6 +355,12 @@ run_step() {
   echo "Train batch/accum: $TRAIN_BATCH_SIZE x $GRAD_ACCUM | epochs=$NUM_EPOCHS | lr=$LEARNING_RATE"
   echo "Eval/save steps  : $EVAL_STEPS / $SAVE_STEPS | val_cap=$EVAL_MAX_SAMPLES"
   echo "Auto-resume      : $AUTO_RESUME | Data-only: $DATA_ONLY | Dry-run: $DRY_RUN"
+  if [[ -n "$PULL_FROM_HUB" ]]; then
+    echo "Pull from HF Hub : $PULL_FROM_HUB"
+  fi
+  if [[ -n "$PUSH_TO_HUB" ]]; then
+    echo "Push to HF Hub   : $PUSH_TO_HUB (public=$HUB_PUBLIC)"
+  fi
   echo "================================================================="
 } | _emit
 
@@ -352,8 +375,23 @@ if [[ "$DATA_ONLY" == false ]]; then
   run_step "01_env_gpu" "01_env.log" "$PYTHON_BIN" -m environment.environment
 fi
 
-# Step 2: Dataset preparation
-if [[ "$SKIP_PREP" == true ]]; then
+# Step 2: Dataset preparation (or pull from Hugging Face Hub)
+if [[ -n "$PULL_FROM_HUB" ]]; then
+  if [[ "$FORCE_PREP" == false && -f "${DATA_DIR}/dataset_dict.json" ]]; then
+    log_msg "Skipping 02_pull_dataset (${DATA_DIR}/dataset_dict.json already exists; pass --force-prep to re-download)."
+    record_status "02_pull_dataset" "SKIPPED" "0" "already exists"
+  else
+    PULL_CMD=(
+      "$PYTHON_BIN" -m data.hub_sync pull
+      --repo-id "$PULL_FROM_HUB"
+      --output-dir "$DATA_DIR"
+    )
+    if [[ "$FORCE_PREP" == true ]]; then
+      PULL_CMD+=(--force)
+    fi
+    run_step "02_pull_dataset" "02_prepare_dataset.log" "${PULL_CMD[@]}"
+  fi
+elif [[ "$SKIP_PREP" == true ]]; then
   log_msg "Skipping 02_prepare_dataset (--skip-prep)."
   record_status "02_prepare_dataset" "SKIPPED" "0" "--skip-prep"
 elif [[ "$FORCE_PREP" == false && -f "${DATA_DIR}/dataset_dict.json" ]]; then
@@ -384,6 +422,19 @@ fi
 # Step 3: Dataset validation
 run_step "03_validate_dataset" "03_validate_dataset.log" \
   "$PYTHON_BIN" -m data.validate_dataset --data-dir "$DATA_DIR"
+
+# Optional Step 3b: Push validated prepared dataset to Hugging Face Hub
+if [[ -n "$PUSH_TO_HUB" ]]; then
+  PUSH_CMD=(
+    "$PYTHON_BIN" -m data.hub_sync push
+    --repo-id "$PUSH_TO_HUB"
+    --data-dir "$DATA_DIR"
+  )
+  if [[ "$HUB_PUBLIC" == true ]]; then
+    PUSH_CMD+=(--public)
+  fi
+  run_step "03b_push_dataset" "03b_push_dataset.log" "${PUSH_CMD[@]}"
+fi
 
 if [[ "$DATA_ONLY" == true ]]; then
   TOTAL_ELAPSED=$(($(date +%s) - PIPELINE_START))

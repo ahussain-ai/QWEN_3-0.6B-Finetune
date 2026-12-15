@@ -20,6 +20,11 @@ bash run_pipeline.sh \
 # Preview commands without running (--dry-run) or prep dataset only (--data-only)
 bash run_pipeline.sh --dataset-config dataset_config.example.json --dry-run
 bash run_pipeline.sh --dataset-config dataset_config.example.json --data-only
+
+# Two-machine workflow: prepare on CPU/Colab + push to HF Hub, then pull + train on H100
+export HF_TOKEN=hf_xxx
+bash run_pipeline.sh --dataset-config dataset_config.example.json --data-only --push-to-hub username/indic-qwen3-sft
+bash run_pipeline.sh --pull-from-hub username/indic-qwen3-sft --ckpt-dir /workspace/ckpt --final-dir /workspace/final --eval-dir /workspace/eval
 ```
 
 Or run each stage manually:
@@ -102,6 +107,7 @@ qwen3_finetuning/
 ├── data/
 │   ├── __init__.py
 │   ├── english_replay.py
+│   ├── hub_sync.py
 │   ├── indic_align.py
 │   ├── prepare_dataset.py
 │   ├── selection.py
@@ -149,6 +155,7 @@ qwen3_finetuning/
 ### `data/`
 
 - **`data/english_replay.py`**: Loads, inspects, normalizes, filters, deduplicates, Qwen3-formats, and samples the English replay dataset (default `declare-lab/flan-mini`, with automatic parquet shard fallback when dataset-card YAML metadata fails `datasets` validation). Logs sample counts before/after schema validation, English-only filtering, code-heavy exclusion, suitability filtering, intra/cross-dataset deduplication, and `MAX_LENGTH` + assistant-mask filtering, then saves the curated English replay pool separately to `ENGLISH_OUTPUT_DIR`.
+- **`data/hub_sync.py`**: Pushes a validated prepared `DatasetDict` (plus `dataset_summary.json`) from `DATA_DIR` to Hugging Face Hub (`python -m data.hub_sync push --repo-id ...`) and pulls it back into local `load_from_disk` Arrow format (`python -m data.hub_sync pull --repo-id ...`) so dataset preparation can run on a cheap CPU node while the H100 pulls and trains directly.
 - **`data/indic_align.py`**: Low-disk streaming loader (`load_indic_align_dataset()`) for the full multi-config `ai4bharat/indic-align` repository. Uses `HfFileSystem` + `pyarrow.parquet.ParquetFile` row-group column projection to stream only the requested Flores-200 native language columns (e.g. `ben_Beng`, `hin_Deva`), dynamically drops finished language columns between row groups, applies a fast coarse-character + batch token-length filter (`MAX_LENGTH`), adjusts per-config caps from prior shortfalls, and enforces an optional `INDIC_ALIGN_MAX_ROWS_PER_CONFIG` scan guard (`50,000` rows by default when capped)—avoiding downloading the 28 GB repo to disk. Converts wide `[[user, assistant], ...]` pairs and `IndoWordNet`/`Anudesh` `interactions` into standard `messages`.
 - **`data/prepare_dataset.py`**: End-to-end dataset builder that writes the merged `DatasetDict` and `dataset_summary.json` to `DATA_DIR`:
   1. **Indic loading & language/category selection**: Reloads `INDIC_DATA_DIR` if present (filtering/capping splits when selection rules are active) or loads `DATASET_SOURCE` (`indicalign_sft_80k.jsonl`), filters to `INDIC_LANGUAGES` (default: 8 IndicAlign languages excluding `pa` and `or`), and applies `SAMPLES_PER_LANGUAGE_PER_CATEGORY` before splitting.
