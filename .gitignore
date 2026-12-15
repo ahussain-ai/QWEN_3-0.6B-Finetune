@@ -12,10 +12,11 @@ data/**/state.json
 __pycache__/
 *.py[cod]
 
-# Training checkpoints
+# Training checkpoints & pipeline logs
 checkpoints/
 outputs/
 runs/
+logs/
 
 # Environment
 venv/

@@ -4,6 +4,26 @@ Single-GPU supervised fine-tuning (SFT) pipeline for Qwen3 models (default: `Qwe
 
 ## End-to-End Pipeline Quickstart (Dataset -> Training -> Evaluation)
 
+### One-Command Automated Pipeline (`run_pipeline.sh`)
+
+Run the entire workflow (env check → dataset prep → validation → GPU smoke test → training → base-vs-trained evaluation) with per-step logging (`logs/run_<TIMESTAMP>/`) and automatic checkpoint/step recovery:
+
+```bash
+# Full end-to-end run with custom dataset JSON and storage directories
+bash run_pipeline.sh \
+  --dataset-config dataset_config.example.json \
+  --data-dir ./data/indic_sft_with_english_replay \
+  --ckpt-dir ./outputs/qwen3-1.7b-indic \
+  --final-dir ./outputs/qwen3-1.7b-indic-final \
+  --eval-dir ./outputs/eval_comparison
+
+# Preview commands without running (--dry-run) or prep dataset only (--data-only)
+bash run_pipeline.sh --dataset-config dataset_config.example.json --dry-run
+bash run_pipeline.sh --dataset-config dataset_config.example.json --data-only
+```
+
+Or run each stage manually:
+
 ### Step 1 — Environment setup
 ```bash
 git clone https://github.com/ahussain-ai/QWEN_3-0.6B-Finetune.git
@@ -77,6 +97,7 @@ qwen3_finetuning/
 ├── main.py
 ├── README.md
 ├── requirements.txt
+├── run_pipeline.sh
 ├── data/
 │   ├── __init__.py
 │   ├── english_replay.py
