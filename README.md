@@ -249,7 +249,7 @@ python -m data.prepare_dataset \
 python -m data.validate_dataset
 
 # Run unit tests
-python -m unittest tests.test_indic_align tests.test_english_replay tests.test_evaluation_and_dataset_config -v
+python -m unittest discover -s tests -v
 ```
 
 ### Complete Dataset Processing Pipeline
