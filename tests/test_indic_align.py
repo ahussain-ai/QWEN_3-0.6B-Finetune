@@ -7,6 +7,7 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from config import MODEL_NAME, PAD_TOKEN_ID
 from data.indic_align import (
     interactions_to_messages,
     is_indic_align_source,
@@ -18,6 +19,7 @@ from data.selection import (
     filter_and_sample_by_language_and_category,
     load_dataset_selection_config,
 )
+from data.validate_dataset import load_tokenizer
 
 
 class IndicAlignLoaderTests(unittest.TestCase):
@@ -161,6 +163,34 @@ class IndicAlignLoaderTests(unittest.TestCase):
                 seed=42,
             )
             self.assertEqual(len(sampled_scalar), 4)
+
+    def test_length_aware_streaming_keeps_valid_quota(self):
+        tokenizer = load_tokenizer(MODEL_NAME, expected_pad_token_id=PAD_TOKEN_ID)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            p = Path(tmp_dir) / "dolly_len.parquet"
+            # First 2 rows are way over 48 tokens; next 2 rows are short <= 48 tokens
+            tbl = pa.table({
+                "doc_id": ["long0", "long1", "short0", "short1"],
+                "hin_Deva": [
+                    [["प्रश्न " * 30, "उत्तर " * 30]],
+                    [["प्रश्न " * 30, "उत्तर " * 30]],
+                    [["प्रश्न 1", "उत्तर 1"]],
+                    [["प्रश्न 2", "उत्तर 2"]],
+                ],
+            })
+            pq.write_table(tbl, str(p))
+
+            ds = load_indic_align_dataset(
+                configs=["Dolly_T"],
+                languages=["hi"],
+                samples_per_lang_cat=2,
+                buffer_multiplier=1.0,
+                tokenizer=tokenizer,
+                max_length=48,
+                shard_map_override={"Dolly_T": [str(p)]},
+            )
+            self.assertEqual(len(ds), 2)
+            self.assertEqual(ds["messages"][0][0]["content"], "प्रश्न 1")
 
 
 if __name__ == "__main__":

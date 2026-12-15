@@ -10,7 +10,7 @@ from huggingface_hub import HfApi, HfFileSystem
 import pyarrow.parquet as pq
 
 from data.selection import _resolve_language_entry, parse_languages_spec, parse_samples_per_lang_cat_spec
-from data.validate_dataset import has_non_empty_assistant
+from data.validate_dataset import compute_batch_token_stats, has_non_empty_assistant
 
 INDIC_ALIGN_REPO_ID = "ai4bharat/indic-align"
 
@@ -358,6 +358,49 @@ def _iter_parquet_batches_resilient(
             time.sleep(min(2 * attempt, 5))
 
 
+def _append_valid_candidates(
+    cand_msgs,
+    cand_langs,
+    cfg,
+    collected_for_cfg,
+    stream_limits,
+    all_messages,
+    all_languages,
+    all_categories,
+    tokenizer=None,
+    max_length=None,
+    enable_thinking=False,
+):
+    if not cand_msgs:
+        return
+    if tokenizer is not None and max_length is not None:
+        tot_toks, sup_toks, has_asst = compute_batch_token_stats(
+            cand_msgs,
+            tokenizer,
+            enable_thinking=enable_thinking,
+            max_length=max_length,
+        )
+        valid_iter = (
+            (msgs, lang)
+            for msgs, lang, tot, sup, has_a in zip(
+                cand_msgs, cand_langs, tot_toks, sup_toks, has_asst
+            )
+            if has_a and sup > 0 and tot <= max_length
+        )
+    else:
+        valid_iter = zip(cand_msgs, cand_langs)
+
+    for msgs, lang in valid_iter:
+        limit = stream_limits.get((lang, cfg)) if stream_limits else None
+        cur_count = collected_for_cfg.get(lang, 0)
+        if limit is not None and cur_count >= limit:
+            continue
+        all_messages.append(msgs)
+        all_languages.append(lang)
+        all_categories.append(cfg)
+        collected_for_cfg[lang] = cur_count + 1
+
+
 def load_indic_align_dataset(
     repo_id=INDIC_ALIGN_REPO_ID,
     configs=None,
@@ -366,6 +409,9 @@ def load_indic_align_dataset(
     include_romanized=False,
     buffer_multiplier=2.5,
     batch_size=512,
+    tokenizer=None,
+    max_length=None,
+    enable_thinking=False,
     shard_map_override=None,
     fs_override=None,
 ):
@@ -440,16 +486,25 @@ def load_indic_align_dataset(
                     fs, repo_id, shard_path, ["interactions"], batch_size=batch_size
                 ):
                     cfg_raw_rows += batch.num_rows
+                    cand_msgs, cand_langs = [], []
                     for raw_inter in batch.to_pydict()["interactions"]:
-                        if limit is not None and collected_for_cfg[target_lang] >= limit:
-                            break
                         msgs = interactions_to_messages(raw_inter)
-                        if msgs is None:
-                            continue
-                        all_messages.append(msgs)
-                        all_languages.append(target_lang)
-                        all_categories.append(cfg)
-                        collected_for_cfg[target_lang] += 1
+                        if msgs is not None:
+                            cand_msgs.append(msgs)
+                            cand_langs.append(target_lang)
+                    _append_valid_candidates(
+                        cand_msgs,
+                        cand_langs,
+                        cfg,
+                        collected_for_cfg,
+                        stream_limits,
+                        all_messages,
+                        all_languages,
+                        all_categories,
+                        tokenizer=tokenizer,
+                        max_length=max_length,
+                        enable_thinking=enable_thinking,
+                    )
                     if limit is not None and collected_for_cfg[target_lang] >= limit:
                         break
                 if limit is not None and collected_for_cfg[target_lang] >= limit:
@@ -494,6 +549,7 @@ def load_indic_align_dataset(
 
                         cfg_raw_rows += tbl.num_rows
                         py_batch = tbl.to_pydict()
+                        cand_msgs, cand_langs = [], []
                         for raw_inter, raw_lang in zip(
                             py_batch["interactions"], py_batch["language"]
                         ):
@@ -503,16 +559,27 @@ def load_indic_align_dataset(
                             if allowed_langs_lower is not None and lang_val not in allowed_langs_lower:
                                 continue
                             limit = stream_limits.get((lang_val, cfg)) if stream_limits else None
-                            cur_count = collected_for_cfg.get(lang_val, 0)
-                            if limit is not None and cur_count >= limit:
+                            if limit is not None and collected_for_cfg.get(lang_val, 0) >= limit:
                                 continue
                             msgs = interactions_to_messages(raw_inter)
                             if msgs is None:
                                 continue
-                            all_messages.append(msgs)
-                            all_languages.append(lang_val)
-                            all_categories.append(cfg)
-                            collected_for_cfg[lang_val] = cur_count + 1
+                            cand_msgs.append(msgs)
+                            cand_langs.append(lang_val)
+
+                        _append_valid_candidates(
+                            cand_msgs,
+                            cand_langs,
+                            cfg,
+                            collected_for_cfg,
+                            stream_limits,
+                            all_messages,
+                            all_languages,
+                            all_categories,
+                            tokenizer=tokenizer,
+                            max_length=max_length,
+                            enable_thinking=enable_thinking,
+                        )
 
                         if stream_limits is not None and all(
                             lim is not None and collected_for_cfg.get(lang, 0) >= lim
@@ -558,23 +625,32 @@ def load_indic_align_dataset(
             ):
                 cfg_raw_rows += batch.num_rows
                 py_batch = batch.to_pydict()
+                cand_msgs, cand_langs = [], []
                 for col in needed_cols:
                     lang = col_to_lang[col]
                     limit = stream_limits.get((lang, cfg)) if stream_limits else None
-                    cur_count = collected_for_cfg.get(lang, 0)
-                    if limit is not None and cur_count >= limit:
+                    if limit is not None and collected_for_cfg.get(lang, 0) >= limit:
                         continue
                     for raw_turns in py_batch[col]:
-                        if limit is not None and cur_count >= limit:
-                            break
                         msgs = interactions_to_messages(raw_turns)
                         if msgs is None:
                             continue
-                        all_messages.append(msgs)
-                        all_languages.append(lang)
-                        all_categories.append(cfg)
-                        cur_count += 1
-                    collected_for_cfg[lang] = cur_count
+                        cand_msgs.append(msgs)
+                        cand_langs.append(lang)
+
+                _append_valid_candidates(
+                    cand_msgs,
+                    cand_langs,
+                    cfg,
+                    collected_for_cfg,
+                    stream_limits,
+                    all_messages,
+                    all_languages,
+                    all_categories,
+                    tokenizer=tokenizer,
+                    max_length=max_length,
+                    enable_thinking=enable_thinking,
+                )
 
                 if stream_limits is not None and all(
                     stream_limits.get((col_to_lang[c], cfg)) is not None

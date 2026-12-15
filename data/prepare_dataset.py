@@ -396,6 +396,9 @@ def _load_or_prepare_indic(
             samples_per_lang_cat=samples_per_lang_cat,
             include_romanized=include_romanized,
             buffer_multiplier=stream_buffer,
+            tokenizer=tokenizer,
+            max_length=max_length,
+            enable_thinking=enable_thinking,
         )
     else:
         indic_dataset = _load_source_dataset(source)

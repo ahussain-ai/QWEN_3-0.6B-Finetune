@@ -6,6 +6,8 @@ import math
 from pathlib import Path
 import random
 
+from datasets import Dataset
+
 _LANGUAGE_FALLBACK_COLUMNS = ("language", "lang", "language_code", "iso_code")
 _CATEGORY_FALLBACK_COLUMNS = (
     "category",
@@ -449,6 +451,13 @@ def extract_language_and_category(
     return languages, categories, lang_col, cat_col
 
 
+def _fast_select(dataset, indices):
+    """Select row indices via PyArrow table.take() when unindexed to avoid slow flatten_indices."""
+    if getattr(dataset, "_indices", None) is None and hasattr(dataset.data, "table"):
+        return Dataset(dataset.data.table.take(indices))
+    return dataset.select(indices)
+
+
 def ensure_language_category_columns(
     dataset,
     language_column="language",
@@ -457,13 +466,21 @@ def ensure_language_category_columns(
     default_category="default",
 ):
     """Return dataset with canonical 'language' and 'category' string columns."""
-    languages, categories, _, _ = extract_language_and_category(
+    languages, categories, detected_lang_col, detected_cat_col = extract_language_and_category(
         dataset,
         language_column=language_column,
         category_column=category_column,
         default_language=default_language,
         default_category=default_category,
     )
+    if (
+        detected_lang_col == "language"
+        and detected_cat_col == "category"
+        and list(dataset["language"]) == languages
+        and list(dataset["category"]) == categories
+    ):
+        return dataset
+
     updated = dataset
     if "language" in updated.column_names:
         updated = updated.remove_columns(["language"])
@@ -554,7 +571,7 @@ def filter_and_sample_by_language_and_category(
             f"[{label}] No examples remain after language/category filtering and sampling."
         )
 
-    filtered = dataset.select(selected_indices)
+    filtered = _fast_select(dataset, selected_indices)
     filtered = ensure_language_category_columns(
         filtered,
         language_column=detected_lang_col or language_column,

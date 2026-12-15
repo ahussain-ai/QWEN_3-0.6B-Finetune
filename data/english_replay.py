@@ -1,6 +1,7 @@
 """Load, inspect, filter, deduplicate, format, and sample English replay data."""
 
 from collections import Counter, defaultdict
+import gc
 import hashlib
 import json
 from pathlib import Path
@@ -9,6 +10,8 @@ import re
 
 from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset
 from huggingface_hub import HfApi
+
+from data.selection import _fast_select
 
 from data.validate_dataset import (
     build_assistant_only_labels,
@@ -515,6 +518,8 @@ def prepare_english_replay_dataset(
     }
 
     # Single-pass columnar curation avoids repeated Arrow row deserialization across 5 passes.
+    pool_budget = max((sample_count + test_holdout_count) * 3, sample_count + test_holdout_count)
+    curation_cap = pool_budget * 2 if load_all_shards else None
     seen = set(existing_fingerprints or ())
     curated_messages = []
     curated_sources = []
@@ -551,10 +556,16 @@ def prepare_english_replay_dataset(
             stage_counts["after_dedup"] += 1
             curated_messages.append(messages)
             curated_sources.append(source_name)
+            if curation_cap is not None and len(curated_messages) >= curation_cap:
+                break
+        if curation_cap is not None and len(curated_messages) >= curation_cap:
+            break
 
     deduped = Dataset.from_dict(
         {"messages": curated_messages, "english_source": curated_sources}
     )
+    del raw_dataset, curated_messages, curated_sources, seen
+    gc.collect()
     print(
         f"[english_replay] Stage 1 (schema): {stage_counts['raw_loaded']:,} -> {stage_counts['after_schema_validation']:,}\n"
         f"[english_replay] Stage 2 (English): {stage_counts['after_schema_validation']:,} -> {stage_counts['after_english_filter']:,}\n"
@@ -563,17 +574,16 @@ def prepare_english_replay_dataset(
         f"[english_replay] Stage 5 (dedup): {stage_counts['after_suitability_filter']:,} -> {stage_counts['after_dedup']:,}",
         flush=True,
     )
-    if not curated_messages:
+    if len(deduped) == 0:
         raise ValueError("No valid English replay samples remain after curation and deduplication.")
 
     # Stage 6: Qwen3 tokenization, assistant-only masking & max_length filter
     # Pre-cap only if candidate pool is huge (> 3x needed) so tokenization stays fast.
-    pool_budget = max((sample_count + test_holdout_count) * 3, sample_count + test_holdout_count)
     if len(deduped) > pool_budget:
         pre_indices = sample_english_indices(
             deduped, pool_budget, strategy=sampling_strategy, seed=seed
         )
-        deduped = deduped.select(pre_indices)
+        deduped = _fast_select(deduped, pre_indices)
         print(
             f"[english_replay] Pre-capped clean pool before tokenization: {len(deduped):,}",
             flush=True,
@@ -616,15 +626,16 @@ def prepare_english_replay_dataset(
     remaining_indices = [i for i in range(len(length_valid)) if i not in train_set]
 
     columns_to_keep = ["messages", "english_source", "total_tokens", "supervised_tokens"]
-    en_train = length_valid.select(train_indices).select_columns(columns_to_keep)
+    en_train = _fast_select(length_valid, train_indices).select_columns(columns_to_keep)
     validate_formatted_examples(en_train, tokenizer, enable_thinking=enable_thinking)
 
     split_dict = {"train": en_train}
     if remaining_indices and test_holdout_count > 0:
         rng = random.Random(seed)
         rng.shuffle(remaining_indices)
-        en_test = length_valid.select(
-            remaining_indices[: min(test_holdout_count, len(remaining_indices))]
+        en_test = _fast_select(
+            length_valid,
+            remaining_indices[: min(test_holdout_count, len(remaining_indices))],
         ).select_columns(columns_to_keep)
         split_dict["test"] = en_test
 
