@@ -459,7 +459,6 @@ def load_indic_align_dataset(
             if cfg == "IndoWordNet":
                 if "interactions" not in schema_cols or "language" not in schema_cols:
                     continue
-                # Determine which languages still need rows
                 if stream_limits is not None:
                     relevant_langs = [
                         lang
@@ -469,39 +468,61 @@ def load_indic_align_dataset(
                     if not relevant_langs:
                         break
 
-                for batch in _iter_parquet_batches_resilient(
-                    fs, repo_id, shard_path, ["interactions", "language"], batch_size=batch_size
-                ):
-                    cfg_raw_rows += batch.num_rows
-                    py_batch = batch.to_pydict()
-                    for raw_inter, raw_lang in zip(
-                        py_batch["interactions"], py_batch["language"]
-                    ):
-                        lang_val = str(raw_lang or "").strip().lower()
-                        if not lang_val:
-                            continue
-                        if allowed_langs_lower is not None and lang_val not in allowed_langs_lower:
-                            continue
-                        limit = stream_limits.get((lang_val, cfg)) if stream_limits else None
-                        cur_count = collected_for_cfg.get(lang_val, 0)
-                        if limit is not None and cur_count >= limit:
-                            continue
-                        msgs = interactions_to_messages(raw_inter)
-                        if msgs is None:
-                            continue
-                        all_messages.append(msgs)
-                        all_languages.append(lang_val)
-                        all_categories.append(cfg)
-                        collected_for_cfg[lang_val] = cur_count + 1
+                # Stride across row groups when shards have thousands of small row groups
+                # (IndoWordNet has ~9,685 row groups per shard sorted by language).
+                pf_iwn_ctx = _open_parquet_file(fs, repo_id, shard_path)
+                pf_iwn = pf_iwn_ctx.__enter__()
+                try:
+                    num_rgs = pf_iwn.num_row_groups
+                    rg_step = max(1, num_rgs // 80) if num_rgs > 80 else 1
+                    for rg_idx in range(0, num_rgs, rg_step):
+                        attempt = 0
+                        while True:
+                            try:
+                                tbl = pf_iwn.read_row_group(
+                                    rg_idx, columns=["interactions", "language"]
+                                )
+                                break
+                            except Exception:
+                                attempt += 1
+                                if attempt > 3:
+                                    raise
+                                time.sleep(min(2 * attempt, 5))
+                                pf_iwn_ctx.__exit__(None, None, None)
+                                pf_iwn_ctx = _open_parquet_file(fs, repo_id, shard_path)
+                                pf_iwn = pf_iwn_ctx.__enter__()
 
-                    if stream_limits is not None:
-                        all_done = all(
+                        cfg_raw_rows += tbl.num_rows
+                        py_batch = tbl.to_pydict()
+                        for raw_inter, raw_lang in zip(
+                            py_batch["interactions"], py_batch["language"]
+                        ):
+                            lang_val = str(raw_lang or "").strip().lower()
+                            if not lang_val:
+                                continue
+                            if allowed_langs_lower is not None and lang_val not in allowed_langs_lower:
+                                continue
+                            limit = stream_limits.get((lang_val, cfg)) if stream_limits else None
+                            cur_count = collected_for_cfg.get(lang_val, 0)
+                            if limit is not None and cur_count >= limit:
+                                continue
+                            msgs = interactions_to_messages(raw_inter)
+                            if msgs is None:
+                                continue
+                            all_messages.append(msgs)
+                            all_languages.append(lang_val)
+                            all_categories.append(cfg)
+                            collected_for_cfg[lang_val] = cur_count + 1
+
+                        if stream_limits is not None and all(
                             lim is not None and collected_for_cfg.get(lang, 0) >= lim
                             for (lang, c_name), lim in stream_limits.items()
                             if c_name == cfg
-                        )
-                        if all_done:
+                        ):
                             break
+                finally:
+                    pf_iwn_ctx.__exit__(None, None, None)
+
                 if stream_limits is not None and all(
                     lim is not None and collected_for_cfg.get(lang, 0) >= lim
                     for (lang, c_name), lim in stream_limits.items()
