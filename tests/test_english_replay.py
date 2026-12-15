@@ -386,6 +386,7 @@ class EnglishReplayPipelineTests(unittest.TestCase):
             self.assertEqual(sum(len(b) for b in batches), len(conv_train))
 
     def test_trl_sft_trainer_consumes_merged_dataset_with_assistant_only_loss(self):
+        import torch
         from transformers import Qwen3Config, Qwen3ForCausalLM
         from trl import SFTConfig
         from training.engine import ReplayRatioSFTTrainer, _resolve_chat_template_kwargs
@@ -448,6 +449,9 @@ class EnglishReplayPipelineTests(unittest.TestCase):
                 packing=False,
                 assistant_only_loss=True,
                 report_to="none",
+                use_cpu=not torch.cuda.is_available(),
+                bf16=False,
+                fp16=False,
                 **_resolve_chat_template_kwargs(False),
             )
             trainer = ReplayRatioSFTTrainer(

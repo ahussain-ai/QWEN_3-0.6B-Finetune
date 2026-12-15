@@ -97,6 +97,7 @@ This writes `comparison_report.md` (overall, per-language, and per-category tabl
 ```text
 qwen3_finetuning/
 ├── __init__.py
+├── .gitattributes
 ├── .gitignore
 ├── config.py
 ├── dataset_config.example.json
@@ -125,8 +126,11 @@ qwen3_finetuning/
 │   ├── __init__.py
 │   └── smoke_test.py
 ├── tests/
+│   ├── __init__.py
 │   ├── test_english_replay.py
-│   └── test_evaluation_and_dataset_config.py
+│   ├── test_evaluation_and_dataset_config.py
+│   ├── test_hub_sync.py
+│   └── test_indic_align.py
 ├── training/
 │   ├── __init__.py
 │   ├── engine.py
@@ -145,7 +149,9 @@ qwen3_finetuning/
 - **`main.py`**: Top-level entry point for training. Invokes `training.engine.run_training()`.
 - **`requirements.txt`**: Python dependency list (`torch==2.14.1+cu130` with the PyTorch CUDA 13.0 index, `transformers`, `datasets`, `accelerate`, `trl>=0.17.0`, `pyarrow>=19,<24`, `numpy`, `pandas`, `tqdm`).
 - **`__init__.py`**: Marks the repository root as a Python package.
-- **`.gitignore`**: Excludes caches, virtual environments, checkpoints, and generated output artifacts from Git.
+- **`.gitignore`**: Excludes caches, virtual environments, checkpoints, logs (`logs/`), and generated output artifacts from Git.
+- **`.gitattributes`**: Enforces LF line endings on `*.sh` scripts (`run_pipeline.sh`).
+- **`run_pipeline.sh`**: Single-command Bash orchestrator (`env check -> dataset prep/HF pull -> validate -> optional HF push -> smoke test -> train -> base-vs-trained evaluation`) with per-step logs under `logs/run_<TIMESTAMP>/` and automatic skip/resume.
 
 ### `environment/`
 
@@ -193,6 +199,8 @@ qwen3_finetuning/
 
 - **`tests/test_english_replay.py`**: Unit and integration tests covering English normalization, filtering, Qwen3 assistant-only masking, deduplication, supervised-token ratio calibration, `InterleavedReplaySampler`, and `ReplayRatioSFTTrainer` consumption.
 - **`tests/test_evaluation_and_dataset_config.py`**: Unit and end-to-end tests covering `QWEN_*` config overrides, `dataset_config.json` precedence, even/weighted water-filling and percentage sampling, metadata preservation, evaluation metrics, and sequential tiny-`Qwen3ForCausalLM` base-vs-trained comparison.
+- **`tests/test_hub_sync.py`**: Unit tests covering Hugging Face Hub dataset push/pull serialization, validation, `dataset_summary.json` sync, and local reuse behavior.
+- **`tests/test_indic_align.py`**: Unit tests covering `ai4bharat/indic-align` Parquet streaming, Flores-200 column resolution, coarse character + fast token-length filtering, row-group column dropping, and `max_rows_per_config` limits.
 
 ### `notebooks/`
 
