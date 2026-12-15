@@ -47,14 +47,18 @@ def parse_languages_spec(raw):
     return cleaned or None
 
 
-def _parse_scalar_quota(val, context="samples_per_language_per_category"):
-    """Parse an int count or percentage/ratio ('25%' or 0.25) into a tagged tuple."""
-    if (
+def _is_parsed_scalar(val):
+    return (
         isinstance(val, tuple)
         and len(val) == 2
         and val[0] in {"count", "ratio"}
         and isinstance(val[1], (int, float))
-    ):
+    )
+
+
+def _parse_scalar_quota(val, context="samples_per_language_per_category"):
+    """Parse an int count or percentage/ratio ('25%' or 0.25) into a tagged tuple."""
+    if _is_parsed_scalar(val):
         return val
     if isinstance(val, bool):
         raise ValueError(f"{context} cannot be a bool.")
@@ -91,6 +95,8 @@ def parse_samples_per_lang_cat_spec(raw):
     """Normalize per-language / per-category sample specs from None, scalar, JSON, or dict."""
     if raw is None:
         return None
+    if _is_parsed_scalar(raw):
+        return raw
     if isinstance(raw, str):
         text = raw.strip()
         if not text:

@@ -14,7 +14,10 @@ from data.indic_align import (
     normalize_indic_align_configs,
     resolve_wide_language_columns,
 )
-from data.selection import filter_and_sample_by_language_and_category
+from data.selection import (
+    filter_and_sample_by_language_and_category,
+    load_dataset_selection_config,
+)
 
 
 class IndicAlignLoaderTests(unittest.TestCase):
@@ -139,6 +142,25 @@ class IndicAlignLoaderTests(unittest.TestCase):
             )
             self.assertEqual(stats["after_language_filter"], len(ds))
             self.assertGreaterEqual(len(sampled), 7)
+
+            # Top-level scalar spec returned by load_dataset_selection_config must be idempotent
+            cfg_file = tmp / "scalar_cfg.json"
+            cfg_file.write_text('{"languages": ["hi", "bn"], "samples_per_language_per_category": 2}', encoding="utf-8")
+            sel_cfg = load_dataset_selection_config(dataset_config_file=str(cfg_file))
+            ds_scalar = load_indic_align_dataset(
+                configs=["Dolly_T"],
+                languages=sel_cfg["languages"],
+                samples_per_lang_cat=sel_cfg["samples_per_language_per_category"],
+                buffer_multiplier=1.0,
+                shard_map_override={"Dolly_T": [str(dolly_path)]},
+            )
+            sampled_scalar, _ = filter_and_sample_by_language_and_category(
+                ds_scalar,
+                languages=sel_cfg["languages"],
+                samples_per_lang_cat=sel_cfg["samples_per_language_per_category"],
+                seed=42,
+            )
+            self.assertEqual(len(sampled_scalar), 4)
 
 
 if __name__ == "__main__":
