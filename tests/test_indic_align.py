@@ -168,11 +168,12 @@ class IndicAlignLoaderTests(unittest.TestCase):
         tokenizer = load_tokenizer(MODEL_NAME, expected_pad_token_id=PAD_TOKEN_ID)
         with tempfile.TemporaryDirectory() as tmp_dir:
             p = Path(tmp_dir) / "dolly_len.parquet"
-            # First 2 rows are way over 48 tokens; next 2 rows are short <= 48 tokens
+            # First row is blatantly overlong (hits coarse char budget), second is moderately over 48 tokens,
+            # next 2 rows are short <= 48 tokens.
             tbl = pa.table({
-                "doc_id": ["long0", "long1", "short0", "short1"],
+                "doc_id": ["giant0", "long1", "short0", "short1"],
                 "hin_Deva": [
-                    [["प्रश्न " * 30, "उत्तर " * 30]],
+                    [["प्रश्न " * 500, "उत्तर " * 500]],
                     [["प्रश्न " * 30, "उत्तर " * 30]],
                     [["प्रश्न 1", "उत्तर 1"]],
                     [["प्रश्न 2", "उत्तर 2"]],
@@ -191,6 +192,55 @@ class IndicAlignLoaderTests(unittest.TestCase):
             )
             self.assertEqual(len(ds), 2)
             self.assertEqual(ds["messages"][0][0]["content"], "प्रश्न 1")
+
+    def test_row_group_column_dropping_and_max_rows_cap(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            p = tmp / "wiki_chat_0.parquet"
+            rg1 = pa.table({
+                "doc_id": [f"r1_{i}" for i in range(4)],
+                "hin_Deva": [[[f"hi {i+4}", f"ans {i+4}"]] for i in range(4)],
+                "ben_Beng": [[[f"bn {i}", f"uttor {i}"]] for i in range(4)],
+            })
+            rg0 = pa.table({
+                "doc_id": [f"r0_{i}" for i in range(4)],
+                "hin_Deva": [[[f"hi {i}", f"ans {i}"]] for i in range(4)],
+                "ben_Beng": [None, None, None, None],
+            }, schema=rg1.schema)
+            rg2 = pa.table({
+                "doc_id": [f"r2_{i}" for i in range(4)],
+                "hin_Deva": [[[f"hi {i+8}", f"ans {i+8}"]] for i in range(4)],
+                "ben_Beng": [[[f"bn {i+4}", f"uttor {i+4}"]] for i in range(4)],
+            })
+            with pq.ParquetWriter(str(p), rg0.schema) as writer:
+                writer.write_table(rg0)
+                writer.write_table(rg1)
+                writer.write_table(rg2)
+
+            # Without max_rows cap: hi reaches cap (2) in rg0, bn continues into rg1 (and finishes before rg2).
+            ds_full = load_indic_align_dataset(
+                configs=["Wiki_Chat"],
+                languages=["hi", "bn"],
+                samples_per_lang_cat=2,
+                buffer_multiplier=1.0,
+                batch_size=2,
+                shard_map_override={"Wiki_Chat": [str(p)]},
+            )
+            self.assertEqual(ds_full["language"].count("hi"), 2)
+            self.assertEqual(ds_full["language"].count("bn"), 2)
+
+            # With max_rows_per_config=4: stops after scanning rg0 (4 rows), even though bn has 0 rows yet.
+            ds_capped = load_indic_align_dataset(
+                configs=["Wiki_Chat"],
+                languages=["hi", "bn"],
+                samples_per_lang_cat=4,
+                buffer_multiplier=1.0,
+                batch_size=2,
+                max_rows_per_config=4,
+                shard_map_override={"Wiki_Chat": [str(p)]},
+            )
+            self.assertEqual(ds_capped["language"].count("hi"), 4)
+            self.assertEqual(ds_capped["language"].count("bn"), 0)
 
 
 if __name__ == "__main__":

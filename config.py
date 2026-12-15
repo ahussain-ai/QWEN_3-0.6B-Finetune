@@ -90,6 +90,9 @@ FINAL_DIR = os.getenv("QWEN_FINAL_DIR", "./outputs/qwen3-1.7b-indic-final")
 DATASET_CONFIG_FILE = os.getenv("QWEN_DATASET_CONFIG_FILE", "").strip() or None
 DATASET_CONFIGS = _env_list("QWEN_DATASET_CONFIGS", "")
 INDIC_ALIGN_STREAM_BUFFER = float(os.getenv("QWEN_INDIC_ALIGN_STREAM_BUFFER", "2.5"))
+INDIC_ALIGN_MAX_ROWS_PER_CONFIG = int(
+    os.getenv("QWEN_INDIC_ALIGN_MAX_ROWS_PER_CONFIG", "50000")
+)
 INDIC_ALIGN_INCLUDE_ROMANIZED = _env_bool("QWEN_INDIC_ALIGN_INCLUDE_ROMANIZED", "false")
 # Default excludes Punjabi ('pa') and Odia ('or') from the 10-language IndicAlign set.
 INDIC_LANGUAGES = _env_list("QWEN_INDIC_LANGUAGES", "bn,gu,hi,kn,ml,mr,ta,te")

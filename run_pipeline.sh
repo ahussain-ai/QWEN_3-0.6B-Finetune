@@ -26,6 +26,7 @@ MAX_LENGTH="${QWEN_MAX_LENGTH:-2048}"
 ENGLISH_RATIO="${QWEN_ENGLISH_REPLAY_RATIO:-0.25}"
 ENGLISH_MAX_SAMPLES="${QWEN_ENGLISH_MAX_SAMPLES:-35000}"
 STREAM_BUFFER="${QWEN_INDIC_ALIGN_STREAM_BUFFER:-1.5}"
+MAX_ROWS_PER_CONFIG="${QWEN_INDIC_ALIGN_MAX_ROWS_PER_CONFIG:-50000}"
 PREP_BATCH_SIZE="${QWEN_DATASET_MAP_BATCH_SIZE:-64}"
 
 TRAIN_BATCH_SIZE="${QWEN_PER_DEVICE_BATCH_SIZE:-4}"
@@ -74,6 +75,7 @@ Dataset & Training Hyperparameters:
   --english-ratio R         English supervised-token replay share (default: 0.25)
   --english-max-samples N   English replay pool cap (default: 35000)
   --stream-buffer F         IndicAlign over-fetch multiplier (default: 1.5)
+  --max-rows-per-config N   Max Parquet rows scanned per IndicAlign subset (default: 50000, 0=unlimited)
   --prep-batch-size N       Tokenization batch size during prep (default: 64)
   --batch-size N            Per-device train batch size (default: 4)
   --eval-batch-size N       Per-device eval batch size (default: 4)
@@ -139,6 +141,7 @@ while [[ $# -gt 0 ]]; do
     --english-ratio) require_arg "$1" "${2:-}"; ENGLISH_RATIO="$2"; shift 2 ;;
     --english-max-samples) require_arg "$1" "${2:-}"; ENGLISH_MAX_SAMPLES="$2"; shift 2 ;;
     --stream-buffer) require_arg "$1" "${2:-}"; STREAM_BUFFER="$2"; shift 2 ;;
+    --max-rows-per-config) require_arg "$1" "${2:-}"; MAX_ROWS_PER_CONFIG="$2"; shift 2 ;;
     --prep-batch-size) require_arg "$1" "${2:-}"; PREP_BATCH_SIZE="$2"; shift 2 ;;
     --batch-size) require_arg "$1" "${2:-}"; TRAIN_BATCH_SIZE="$2"; shift 2 ;;
     --eval-batch-size) require_arg "$1" "${2:-}"; EVAL_BATCH_SIZE="$2"; shift 2 ;;
@@ -218,6 +221,7 @@ export QWEN_MAX_LENGTH="$MAX_LENGTH"
 export QWEN_ENGLISH_REPLAY_RATIO="$ENGLISH_RATIO"
 export QWEN_ENGLISH_MAX_SAMPLES="$ENGLISH_MAX_SAMPLES"
 export QWEN_INDIC_ALIGN_STREAM_BUFFER="$STREAM_BUFFER"
+export QWEN_INDIC_ALIGN_MAX_ROWS_PER_CONFIG="$MAX_ROWS_PER_CONFIG"
 export QWEN_DATASET_MAP_BATCH_SIZE="$PREP_BATCH_SIZE"
 export QWEN_PER_DEVICE_BATCH_SIZE="$TRAIN_BATCH_SIZE"
 export QWEN_PER_DEVICE_EVAL_BATCH_SIZE="$EVAL_BATCH_SIZE"
@@ -365,6 +369,7 @@ else
     --max-length "$MAX_LENGTH"
     --batch-size "$PREP_BATCH_SIZE"
     --stream-buffer "$STREAM_BUFFER"
+    --indic-max-rows-per-config "$MAX_ROWS_PER_CONFIG"
     --english-ratio "$ENGLISH_RATIO"
     --english-max-samples "$ENGLISH_MAX_SAMPLES"
     --english-cache-dir "$ENGLISH_CACHE_DIR"

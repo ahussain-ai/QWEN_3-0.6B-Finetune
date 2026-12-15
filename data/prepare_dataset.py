@@ -29,6 +29,7 @@ from config import (
     ENGLISH_SAMPLING_STRATEGY,
     ENGLISH_SEED,
     INDIC_ALIGN_INCLUDE_ROMANIZED,
+    INDIC_ALIGN_MAX_ROWS_PER_CONFIG,
     INDIC_ALIGN_STREAM_BUFFER,
     INDIC_DATA_DIR,
     INDIC_LANGUAGES,
@@ -270,6 +271,7 @@ def _load_or_prepare_indic(
     selection_cfg=None,
     include_romanized=False,
     stream_buffer=2.5,
+    max_rows_per_config=INDIC_ALIGN_MAX_ROWS_PER_CONFIG,
 ):
     """Load existing IndicAlign DatasetDict untouched, or build it from source."""
     selection_cfg = selection_cfg or {}
@@ -389,6 +391,9 @@ def _load_or_prepare_indic(
 
     print("Loading primary Indic dataset...")
     if is_indic_align_source(source):
+        eff_max_rows = max_rows_per_config
+        if eff_max_rows is None and samples_per_lang_cat is None:
+            eff_max_rows = 0
         indic_dataset = load_indic_align_dataset(
             repo_id=source,
             configs=selection_cfg.get("configs"),
@@ -399,6 +404,7 @@ def _load_or_prepare_indic(
             tokenizer=tokenizer,
             max_length=max_length,
             enable_thinking=enable_thinking,
+            max_rows_per_config=eff_max_rows,
         )
     else:
         indic_dataset = _load_source_dataset(source)
@@ -537,6 +543,7 @@ def prepare_dataset(
     dataset_configs=None,
     include_romanized=INDIC_ALIGN_INCLUDE_ROMANIZED,
     indic_align_stream_buffer=INDIC_ALIGN_STREAM_BUFFER,
+    indic_align_max_rows_per_config=INDIC_ALIGN_MAX_ROWS_PER_CONFIG,
 ):
     if english_ratio_mode != "supervised_tokens":
         raise ValueError(
@@ -572,6 +579,12 @@ def prepare_dataset(
         selection_cfg=selection_cfg,
         include_romanized=include_romanized,
         stream_buffer=indic_align_stream_buffer,
+        max_rows_per_config=(
+            indic_align_max_rows_per_config
+            if selection_cfg.get("samples_per_language_per_category") is not None
+            or indic_align_max_rows_per_config != INDIC_ALIGN_MAX_ROWS_PER_CONFIG
+            else 0
+        ),
     )
 
     final_splits = DatasetDict({
@@ -758,6 +771,12 @@ def main():
         default=INDIC_ALIGN_STREAM_BUFFER,
         help="Over-fetch multiplier during ai4bharat/indic-align streaming to cover MAX_LENGTH filtering.",
     )
+    parser.add_argument(
+        "--indic-max-rows-per-config",
+        type=int,
+        default=INDIC_ALIGN_MAX_ROWS_PER_CONFIG,
+        help="Max Parquet rows to scan per IndicAlign subset when capped (0 = unlimited).",
+    )
     args = parser.parse_args()
     prepare_dataset(
         source=args.source,
@@ -784,6 +803,7 @@ def main():
         dataset_configs=args.dataset_configs,
         include_romanized=args.include_romanized,
         indic_align_stream_buffer=args.stream_buffer,
+        indic_align_max_rows_per_config=args.indic_max_rows_per_config,
     )
 
 

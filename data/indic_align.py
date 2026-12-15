@@ -10,7 +10,7 @@ from huggingface_hub import HfApi, HfFileSystem
 import pyarrow.parquet as pq
 
 from data.selection import _resolve_language_entry, parse_languages_spec, parse_samples_per_lang_cat_spec
-from data.validate_dataset import compute_batch_token_stats, has_non_empty_assistant
+from data.validate_dataset import has_non_empty_assistant
 
 INDIC_ALIGN_REPO_ID = "ai4bharat/indic-align"
 
@@ -220,6 +220,7 @@ def _compute_per_config_stream_limits(
     configs,
     samples_per_lang_cat,
     buffer_multiplier=2.5,
+    has_tokenizer=False,
 ):
     """Compute buffered per-(language, config) caps to stop remote streaming early."""
     parsed_spec = parse_samples_per_lang_cat_spec(samples_per_lang_cat)
@@ -231,6 +232,11 @@ def _compute_per_config_stream_limits(
         eff_langs = [k for k in ISO_TO_FLORES_NATIVE if k != "en"]
 
     num_configs = max(1, len(configs))
+    headroom = (
+        max(1.0, min(buffer_multiplier, 1.5))
+        if has_tokenizer
+        else max(1.0, buffer_multiplier)
+    )
     limits = {}
     any_capped = False
 
@@ -250,15 +256,8 @@ def _compute_per_config_stream_limits(
                 if val == 0:
                     cap = 0
                 else:
-                    # Headroom covers MAX_LENGTH drops and cross-config shortfall redistribution.
                     ideal = math.ceil(val / num_configs)
-                    cap = min(
-                        val,
-                        max(
-                            int(math.ceil(ideal * buffer_multiplier)),
-                            int(math.ceil(val * 0.5)),
-                        ),
-                    )
+                    cap = min(val, max(ideal, int(math.ceil(ideal * headroom))))
                 for cfg in configs:
                     limits[(canonical_lang, cfg)] = cap
             else:
@@ -312,6 +311,48 @@ def _compute_per_config_stream_limits(
     return limits if any_capped else None
 
 
+def _adjust_limits_for_remaining_configs(
+    stream_limits,
+    parsed_spec,
+    configs,
+    cfg_idx,
+    collected_global,
+    buffer_multiplier=2.5,
+    has_tokenizer=False,
+):
+    """Tighten scalar language caps dynamically using prior-config collection counts."""
+    if stream_limits is None or parsed_spec is None:
+        return stream_limits
+    cfg = configs[cfg_idx]
+    num_configs = max(1, len(configs))
+    rem_configs = max(1, num_configs - cfg_idx)
+    headroom = (
+        max(1.0, min(buffer_multiplier, 1.5))
+        if has_tokenizer
+        else max(1.0, buffer_multiplier)
+    )
+    adjusted = dict(stream_limits)
+    for (lang, c_name), base_cap in list(stream_limits.items()):
+        if c_name != cfg or base_cap is None:
+            continue
+        lang_entry = _resolve_language_entry(lang, parsed_spec)
+        if isinstance(lang_entry, tuple) and lang_entry[0] == "count":
+            val = lang_entry[1]
+            if val <= 0:
+                adjusted[(lang, cfg)] = 0
+            else:
+                ideal = math.ceil(val / num_configs)
+                remaining_need = max(0, val - collected_global.get(lang, 0))
+                rem_share = (
+                    math.ceil(remaining_need / rem_configs) if remaining_need > 0 else 0
+                )
+                adjusted[(lang, cfg)] = min(
+                    val,
+                    max(ideal, int(math.ceil(rem_share * headroom))),
+                )
+    return adjusted
+
+
 @contextmanager
 def _open_parquet_file(fs, repo_id, rel_path):
     local_path = Path(rel_path)
@@ -358,11 +399,91 @@ def _iter_parquet_batches_resilient(
             time.sleep(min(2 * attempt, 5))
 
 
+def _read_row_group_resilient(
+    pf_holder,
+    fs,
+    repo_id,
+    rel_path,
+    rg_idx,
+    columns,
+    max_retries=3,
+):
+    """Read one Parquet row group with connection reopen/retry on transient failures."""
+    attempt = 0
+    while True:
+        try:
+            return pf_holder["pf"].read_row_group(rg_idx, columns=columns)
+        except Exception:
+            attempt += 1
+            if attempt > max_retries:
+                raise
+            time.sleep(min(2 * attempt, 5))
+            pf_holder["ctx"].__exit__(None, None, None)
+            pf_holder["ctx"] = _open_parquet_file(fs, repo_id, rel_path)
+            pf_holder["pf"] = pf_holder["ctx"].__enter__()
+
+
+def _exceeds_coarse_char_budget(messages, max_length):
+    """Skip blatantly overlong texts before invoking Jinja/tokenization."""
+    raw_chars = sum(len(msg.get("content", "")) for msg in messages)
+    if raw_chars <= max_length * 16:
+        return False
+    non_ws_chars = sum(
+        len(part) for msg in messages for part in msg.get("content", "").split()
+    )
+    return non_ws_chars > max_length * 12
+
+
+def _filter_by_token_length(
+    cand_msgs,
+    cand_langs,
+    tokenizer,
+    max_length,
+    enable_thinking=False,
+    tok_batch_size=256,
+):
+    """Fast exact chat-template token-length filter without offset-mapping overhead."""
+    if not cand_msgs or tokenizer is None or max_length is None:
+        return list(zip(cand_msgs, cand_langs))
+
+    kept = []
+    short_cands = [
+        (msgs, lang)
+        for msgs, lang in zip(cand_msgs, cand_langs)
+        if not _exceeds_coarse_char_budget(msgs, max_length)
+    ]
+    for start in range(0, len(short_cands), tok_batch_size):
+        chunk = short_cands[start : start + tok_batch_size]
+        rendered = [
+            tokenizer.apply_chat_template(
+                msgs,
+                tokenize=False,
+                add_generation_prompt=False,
+                enable_thinking=enable_thinking,
+            )
+            for msgs, _ in chunk
+        ]
+        try:
+            encoded = tokenizer(
+                rendered,
+                add_special_tokens=False,
+                return_attention_mask=False,
+                return_token_type_ids=False,
+            )
+        except TypeError:
+            encoded = tokenizer(rendered, add_special_tokens=False)
+        for (msgs, lang), ids in zip(chunk, encoded["input_ids"]):
+            if len(ids) <= max_length:
+                kept.append((msgs, lang))
+    return kept
+
+
 def _append_valid_candidates(
     cand_msgs,
     cand_langs,
     cfg,
     collected_for_cfg,
+    collected_global,
     stream_limits,
     all_messages,
     all_languages,
@@ -373,24 +494,15 @@ def _append_valid_candidates(
 ):
     if not cand_msgs:
         return
-    if tokenizer is not None and max_length is not None:
-        tot_toks, sup_toks, has_asst = compute_batch_token_stats(
-            cand_msgs,
-            tokenizer,
-            enable_thinking=enable_thinking,
-            max_length=max_length,
-        )
-        valid_iter = (
-            (msgs, lang)
-            for msgs, lang, tot, sup, has_a in zip(
-                cand_msgs, cand_langs, tot_toks, sup_toks, has_asst
-            )
-            if has_a and sup > 0 and tot <= max_length
-        )
-    else:
-        valid_iter = zip(cand_msgs, cand_langs)
+    valid_pairs = _filter_by_token_length(
+        cand_msgs,
+        cand_langs,
+        tokenizer=tokenizer,
+        max_length=max_length,
+        enable_thinking=enable_thinking,
+    )
 
-    for msgs, lang in valid_iter:
+    for msgs, lang in valid_pairs:
         limit = stream_limits.get((lang, cfg)) if stream_limits else None
         cur_count = collected_for_cfg.get(lang, 0)
         if limit is not None and cur_count >= limit:
@@ -399,6 +511,17 @@ def _append_valid_candidates(
         all_languages.append(lang)
         all_categories.append(cfg)
         collected_for_cfg[lang] = cur_count + 1
+        collected_global[lang] = collected_global.get(lang, 0) + 1
+
+
+def _all_config_targets_met(stream_limits, cfg, target_langs, collected_for_cfg):
+    if stream_limits is None:
+        return False
+    return all(
+        stream_limits.get((lang, cfg)) is not None
+        and collected_for_cfg.get(lang, 0) >= stream_limits[(lang, cfg)]
+        for lang in target_langs
+    )
 
 
 def load_indic_align_dataset(
@@ -412,6 +535,7 @@ def load_indic_align_dataset(
     tokenizer=None,
     max_length=None,
     enable_thinking=False,
+    max_rows_per_config=None,
     shard_map_override=None,
     fs_override=None,
 ):
@@ -419,6 +543,8 @@ def load_indic_align_dataset(
     selected_configs = normalize_indic_align_configs(configs)
     parsed_langs = parse_languages_spec(languages)
     allowed_langs_lower = {l.lower() for l in parsed_langs} if parsed_langs else None
+    parsed_spec = parse_samples_per_lang_cat_spec(samples_per_lang_cat)
+    row_scan_cap = max_rows_per_config if (max_rows_per_config and max_rows_per_config > 0) else None
 
     if shard_map_override is not None:
         config_files = shard_map_override
@@ -438,14 +564,15 @@ def load_indic_align_dataset(
             config_files[cfg] = matched
 
     fs = fs_override or HfFileSystem()
-    stream_limits = _compute_per_config_stream_limits(
+    base_stream_limits = _compute_per_config_stream_limits(
         languages=parsed_langs,
         configs=selected_configs,
-        samples_per_lang_cat=samples_per_lang_cat,
+        samples_per_lang_cat=parsed_spec,
         buffer_multiplier=buffer_multiplier,
+        has_tokenizer=(tokenizer is not None and max_length is not None),
     )
 
-    if stream_limits is None:
+    if base_stream_limits is None:
         print(
             "[indic_align] Warning: no per-language count limit set; streaming full selected "
             f"configs {selected_configs}. Set QWEN_SAMPLES_PER_LANGUAGE_PER_CATEGORY (e.g. 5000) "
@@ -456,97 +583,109 @@ def load_indic_align_dataset(
     all_messages = []
     all_languages = []
     all_categories = []
+    collected_global = {}
 
-    for cfg in selected_configs:
+    for cfg_idx, cfg in enumerate(selected_configs):
         shards = config_files.get(cfg, [])
+        stream_limits = _adjust_limits_for_remaining_configs(
+            base_stream_limits,
+            parsed_spec=parsed_spec,
+            configs=selected_configs,
+            cfg_idx=cfg_idx,
+            collected_global=collected_global,
+            buffer_multiplier=buffer_multiplier,
+            has_tokenizer=(tokenizer is not None and max_length is not None),
+        )
         collected_for_cfg = {}
         cfg_raw_rows = 0
         shards_touched = 0
+        cfg_t0 = time.time()
+        last_log_t = cfg_t0
         print(
             f"[indic_align] Streaming {cfg} ({len(shards)} shard(s))...",
             flush=True,
         )
 
         for shard_path in shards:
-            with _open_parquet_file(fs, repo_id, shard_path) as pf_meta:
-                schema_cols = pf_meta.schema_arrow.names
-            shards_touched += 1
+            if row_scan_cap is not None and cfg_raw_rows >= row_scan_cap:
+                break
 
-            if cfg == "Anudesh":
-                if "interactions" not in schema_cols:
-                    continue
-                target_lang = "hi"
-                if allowed_langs_lower is not None and target_lang not in allowed_langs_lower:
-                    break
-                limit = stream_limits.get((target_lang, cfg)) if stream_limits else None
-                if limit == 0:
-                    break
-                collected_for_cfg.setdefault(target_lang, 0)
-                for batch in _iter_parquet_batches_resilient(
-                    fs, repo_id, shard_path, ["interactions"], batch_size=batch_size
-                ):
-                    cfg_raw_rows += batch.num_rows
-                    cand_msgs, cand_langs = [], []
-                    for raw_inter in batch.to_pydict()["interactions"]:
-                        msgs = interactions_to_messages(raw_inter)
-                        if msgs is not None:
-                            cand_msgs.append(msgs)
-                            cand_langs.append(target_lang)
-                    _append_valid_candidates(
-                        cand_msgs,
-                        cand_langs,
-                        cfg,
-                        collected_for_cfg,
-                        stream_limits,
-                        all_messages,
-                        all_languages,
-                        all_categories,
-                        tokenizer=tokenizer,
-                        max_length=max_length,
-                        enable_thinking=enable_thinking,
-                    )
+            shards_touched += 1
+            pf_ctx = _open_parquet_file(fs, repo_id, shard_path)
+            pf = pf_ctx.__enter__()
+            pf_holder = {"ctx": pf_ctx, "pf": pf}
+            try:
+                schema_cols = pf_holder["pf"].schema_arrow.names
+
+                if cfg == "Anudesh":
+                    if "interactions" not in schema_cols:
+                        continue
+                    target_lang = "hi"
+                    if allowed_langs_lower is not None and target_lang not in allowed_langs_lower:
+                        break
+                    limit = stream_limits.get((target_lang, cfg)) if stream_limits else None
+                    if limit == 0:
+                        break
+                    collected_for_cfg.setdefault(target_lang, 0)
+                    pf_holder["ctx"].__exit__(None, None, None)
+                    pf_holder["ctx"] = None
+                    for batch in _iter_parquet_batches_resilient(
+                        fs, repo_id, shard_path, ["interactions"], batch_size=batch_size
+                    ):
+                        cfg_raw_rows += batch.num_rows
+                        cand_msgs, cand_langs = [], []
+                        for raw_inter in batch.to_pydict()["interactions"]:
+                            msgs = interactions_to_messages(raw_inter)
+                            if msgs is not None:
+                                cand_msgs.append(msgs)
+                                cand_langs.append(target_lang)
+                        _append_valid_candidates(
+                            cand_msgs,
+                            cand_langs,
+                            cfg,
+                            collected_for_cfg,
+                            collected_global,
+                            stream_limits,
+                            all_messages,
+                            all_languages,
+                            all_categories,
+                            tokenizer=tokenizer,
+                            max_length=max_length,
+                            enable_thinking=enable_thinking,
+                        )
+                        if limit is not None and collected_for_cfg[target_lang] >= limit:
+                            break
+                        if row_scan_cap is not None and cfg_raw_rows >= row_scan_cap:
+                            break
                     if limit is not None and collected_for_cfg[target_lang] >= limit:
                         break
-                if limit is not None and collected_for_cfg[target_lang] >= limit:
-                    break
-                continue
-
-            if cfg == "IndoWordNet":
-                if "interactions" not in schema_cols or "language" not in schema_cols:
                     continue
-                if stream_limits is not None:
-                    relevant_langs = [
-                        lang
-                        for (lang, c_name), lim in stream_limits.items()
-                        if c_name == cfg and (lim is None or collected_for_cfg.get(lang, 0) < lim)
-                    ]
-                    if not relevant_langs:
-                        break
 
-                # Stride across row groups when shards have thousands of small row groups
-                # (IndoWordNet has ~9,685 row groups per shard sorted by language).
-                pf_iwn_ctx = _open_parquet_file(fs, repo_id, shard_path)
-                pf_iwn = pf_iwn_ctx.__enter__()
-                try:
-                    num_rgs = pf_iwn.num_row_groups
+                if cfg == "IndoWordNet":
+                    if "interactions" not in schema_cols or "language" not in schema_cols:
+                        continue
+                    if stream_limits is not None:
+                        relevant_langs = [
+                            lang
+                            for (lang, c_name), lim in stream_limits.items()
+                            if c_name == cfg and (lim is None or collected_for_cfg.get(lang, 0) < lim)
+                        ]
+                        if not relevant_langs:
+                            break
+
+                    num_rgs = pf_holder["pf"].num_row_groups
                     rg_step = max(1, num_rgs // 80) if num_rgs > 80 else 1
                     for rg_idx in range(0, num_rgs, rg_step):
-                        attempt = 0
-                        while True:
-                            try:
-                                tbl = pf_iwn.read_row_group(
-                                    rg_idx, columns=["interactions", "language"]
-                                )
-                                break
-                            except Exception:
-                                attempt += 1
-                                if attempt > 3:
-                                    raise
-                                time.sleep(min(2 * attempt, 5))
-                                pf_iwn_ctx.__exit__(None, None, None)
-                                pf_iwn_ctx = _open_parquet_file(fs, repo_id, shard_path)
-                                pf_iwn = pf_iwn_ctx.__enter__()
-
+                        if row_scan_cap is not None and cfg_raw_rows >= row_scan_cap:
+                            break
+                        tbl = _read_row_group_resilient(
+                            pf_holder,
+                            fs,
+                            repo_id,
+                            shard_path,
+                            rg_idx,
+                            columns=["interactions", "language"],
+                        )
                         cfg_raw_rows += tbl.num_rows
                         py_batch = tbl.to_pydict()
                         cand_msgs, cand_langs = [], []
@@ -572,6 +711,7 @@ def load_indic_align_dataset(
                             cand_langs,
                             cfg,
                             collected_for_cfg,
+                            collected_global,
                             stream_limits,
                             all_messages,
                             all_languages,
@@ -580,98 +720,144 @@ def load_indic_align_dataset(
                             max_length=max_length,
                             enable_thinking=enable_thinking,
                         )
-
                         if stream_limits is not None and all(
                             lim is not None and collected_for_cfg.get(lang, 0) >= lim
                             for (lang, c_name), lim in stream_limits.items()
                             if c_name == cfg
                         ):
                             break
-                finally:
-                    pf_iwn_ctx.__exit__(None, None, None)
+                    if stream_limits is not None and all(
+                        lim is not None and collected_for_cfg.get(lang, 0) >= lim
+                        for (lang, c_name), lim in stream_limits.items()
+                        if c_name == cfg
+                    ):
+                        break
+                    continue
 
-                if stream_limits is not None and all(
-                    lim is not None and collected_for_cfg.get(lang, 0) >= lim
-                    for (lang, c_name), lim in stream_limits.items()
-                    if c_name == cfg
-                ):
-                    break
-                continue
-
-            # Wide parallel configs (Dolly_T, Indic_ShareLlama, OpenAssistant_T, WikiHow, Wiki_Conv, Wiki_Chat, ...)
-            col_to_lang = resolve_wide_language_columns(
-                schema_cols,
-                languages=parsed_langs,
-                include_romanized=include_romanized,
-            )
-            if not col_to_lang:
-                raise ValueError(
-                    f"[{repo_id}/{cfg}] None of requested languages {parsed_langs} matched "
-                    f"schema columns {schema_cols}."
+                # Wide parallel configs (Dolly_T, Indic_ShareLlama, OpenAssistant_T, WikiHow, Wiki_Conv, Wiki_Chat, ...)
+                col_to_lang = resolve_wide_language_columns(
+                    schema_cols,
+                    languages=parsed_langs,
+                    include_romanized=include_romanized,
                 )
+                if not col_to_lang:
+                    raise ValueError(
+                        f"[{repo_id}/{cfg}] None of requested languages {parsed_langs} matched "
+                        f"schema columns {schema_cols}."
+                    )
+                target_langs = sorted(set(col_to_lang.values()))
+                num_rgs = pf_holder["pf"].num_row_groups
 
-            needed_cols = [
-                col
-                for col, lang in col_to_lang.items()
-                if stream_limits is None
-                or stream_limits.get((lang, cfg)) is None
-                or collected_for_cfg.get(lang, 0) < stream_limits[(lang, cfg)]
-            ]
-            if not needed_cols:
-                break
+                for rg_idx in range(num_rgs):
+                    if row_scan_cap is not None and cfg_raw_rows >= row_scan_cap:
+                        break
+                    needed_cols = [
+                        col
+                        for col, lang in col_to_lang.items()
+                        if stream_limits is None
+                        or stream_limits.get((lang, cfg)) is None
+                        or collected_for_cfg.get(lang, 0) < stream_limits[(lang, cfg)]
+                    ]
+                    if not needed_cols:
+                        break
 
-            for batch in _iter_parquet_batches_resilient(
-                fs, repo_id, shard_path, needed_cols, batch_size=batch_size
-            ):
-                cfg_raw_rows += batch.num_rows
-                py_batch = batch.to_pydict()
-                cand_msgs, cand_langs = [], []
-                for col in needed_cols:
-                    lang = col_to_lang[col]
-                    limit = stream_limits.get((lang, cfg)) if stream_limits else None
-                    if limit is not None and collected_for_cfg.get(lang, 0) >= limit:
-                        continue
-                    for raw_turns in py_batch[col]:
-                        msgs = interactions_to_messages(raw_turns)
-                        if msgs is None:
-                            continue
-                        cand_msgs.append(msgs)
-                        cand_langs.append(lang)
+                    tbl = _read_row_group_resilient(
+                        pf_holder,
+                        fs,
+                        repo_id,
+                        shard_path,
+                        rg_idx,
+                        columns=needed_cols,
+                    )
+                    for offset in range(0, tbl.num_rows, batch_size):
+                        if row_scan_cap is not None and cfg_raw_rows >= row_scan_cap:
+                            break
+                        sub_tbl = tbl.slice(offset, min(batch_size, tbl.num_rows - offset))
+                        cfg_raw_rows += sub_tbl.num_rows
+                        py_batch = sub_tbl.to_pydict()
+                        cand_msgs, cand_langs = [], []
+                        for col in needed_cols:
+                            lang = col_to_lang[col]
+                            limit = stream_limits.get((lang, cfg)) if stream_limits else None
+                            if limit is not None and collected_for_cfg.get(lang, 0) >= limit:
+                                continue
+                            for raw_turns in py_batch[col]:
+                                msgs = interactions_to_messages(raw_turns)
+                                if msgs is None:
+                                    continue
+                                cand_msgs.append(msgs)
+                                cand_langs.append(lang)
 
-                _append_valid_candidates(
-                    cand_msgs,
-                    cand_langs,
-                    cfg,
-                    collected_for_cfg,
-                    stream_limits,
-                    all_messages,
-                    all_languages,
-                    all_categories,
-                    tokenizer=tokenizer,
-                    max_length=max_length,
-                    enable_thinking=enable_thinking,
-                )
+                        _append_valid_candidates(
+                            cand_msgs,
+                            cand_langs,
+                            cfg,
+                            collected_for_cfg,
+                            collected_global,
+                            stream_limits,
+                            all_messages,
+                            all_languages,
+                            all_categories,
+                            tokenizer=tokenizer,
+                            max_length=max_length,
+                            enable_thinking=enable_thinking,
+                        )
+                        now = time.time()
+                        if now - last_log_t >= 15.0:
+                            langs_done = (
+                                sum(
+                                    1
+                                    for l in target_langs
+                                    if stream_limits.get((l, cfg)) is not None
+                                    and collected_for_cfg.get(l, 0) >= stream_limits[(l, cfg)]
+                                )
+                                if stream_limits
+                                else 0
+                            )
+                            print(
+                                f"[indic_align]   {cfg} progress: shard {shards_touched}/{len(shards)}, "
+                                f"rows={cfg_raw_rows:,}, collected={sum(collected_for_cfg.values()):,}, "
+                                f"langs_done={langs_done}/{len(target_langs)} ({now - cfg_t0:.1f}s)",
+                                flush=True,
+                            )
+                            last_log_t = now
 
-                if stream_limits is not None and all(
-                    stream_limits.get((col_to_lang[c], cfg)) is not None
-                    and collected_for_cfg.get(col_to_lang[c], 0)
-                    >= stream_limits[(col_to_lang[c], cfg)]
-                    for c in col_to_lang
-                ):
+                        if _all_config_targets_met(
+                            stream_limits, cfg, target_langs, collected_for_cfg
+                        ):
+                            break
+
+                    if _all_config_targets_met(
+                        stream_limits, cfg, target_langs, collected_for_cfg
+                    ):
+                        break
+
+                if len(shards) > 1:
+                    now = time.time()
+                    print(
+                        f"[indic_align]   {cfg} shard {shards_touched}/{len(shards)}: "
+                        f"rows={cfg_raw_rows:,}, collected={sum(collected_for_cfg.values()):,} "
+                        f"({now - cfg_t0:.1f}s)",
+                        flush=True,
+                    )
+                    last_log_t = now
+
+                if _all_config_targets_met(stream_limits, cfg, target_langs, collected_for_cfg):
                     break
-
-            if stream_limits is not None and all(
-                stream_limits.get((col_to_lang[c], cfg)) is not None
-                and collected_for_cfg.get(col_to_lang[c], 0)
-                >= stream_limits[(col_to_lang[c], cfg)]
-                for c in col_to_lang
-            ):
-                break
+            finally:
+                if pf_holder["ctx"] is not None:
+                    pf_holder["ctx"].__exit__(None, None, None)
 
         total_cfg = sum(collected_for_cfg.values())
+        stopped_reason = (
+            " (hit row scan cap)"
+            if row_scan_cap is not None and cfg_raw_rows >= row_scan_cap
+            else ""
+        )
         print(
             f"[indic_align] {cfg}: read {cfg_raw_rows:,} row(s) across {shards_touched}/{len(shards)} "
-            f"shard(s) -> collected {total_cfg:,} conversations across {len(collected_for_cfg)} language(s)",
+            f"shard(s) -> collected {total_cfg:,} conversations across {len(collected_for_cfg)} language(s)"
+            f"{stopped_reason}",
             flush=True,
         )
 
