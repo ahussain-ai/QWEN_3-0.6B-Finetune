@@ -436,12 +436,12 @@ class DatasetConfigAndEvaluationTests(unittest.TestCase):
         from trl import SFTConfig
         from training.engine import _resolve_warmup_kwargs
 
-        # config.py exposes WARMUP_STEPS (default 0.06), no WARMUP_RATIO
+        # config.py exposes integer WARMUP_STEPS (default 100), no WARMUP_RATIO
         proc = subprocess.run(
             [
                 sys.executable,
                 "-c",
-                "import config, json; print(json.dumps({'has_ratio': hasattr(config, 'WARMUP_RATIO'), 'warmup': config.WARMUP_STEPS}))",
+                "import config, json; print(json.dumps({'has_ratio': hasattr(config, 'WARMUP_RATIO'), 'warmup': config.WARMUP_STEPS, 'is_int': isinstance(config.WARMUP_STEPS, int)}))",
             ],
             cwd=str(Path(__file__).resolve().parent.parent),
             capture_output=True,
@@ -450,10 +450,11 @@ class DatasetConfigAndEvaluationTests(unittest.TestCase):
         )
         cfg_data = json.loads(proc.stdout.strip())
         self.assertFalse(cfg_data["has_ratio"])
-        self.assertEqual(cfg_data["warmup"], 0.06)
+        self.assertTrue(cfg_data["is_int"])
+        self.assertEqual(cfg_data["warmup"], 100)
 
         env = dict(os.environ)
-        env["QWEN_WARMUP_STEPS"] = "120"
+        env["QWEN_WARMUP_STEPS"] = "200"
         proc_override = subprocess.run(
             [sys.executable, "-c", "import config; print(config.WARMUP_STEPS)"],
             cwd=str(Path(__file__).resolve().parent.parent),
@@ -462,7 +463,7 @@ class DatasetConfigAndEvaluationTests(unittest.TestCase):
             text=True,
             check=True,
         )
-        self.assertEqual(float(proc_override.stdout.strip()), 120.0)
+        self.assertEqual(int(proc_override.stdout.strip()), 200)
 
         kw_ratio, _ = _resolve_warmup_kwargs(0.06)
         kw_steps, _ = _resolve_warmup_kwargs(100)

@@ -34,7 +34,7 @@ EVAL_BATCH_SIZE="${QWEN_PER_DEVICE_EVAL_BATCH_SIZE:-4}"
 GRAD_ACCUM="${QWEN_GRADIENT_ACCUMULATION_STEPS:-4}"
 NUM_EPOCHS="${QWEN_NUM_EPOCHS:-1}"
 LEARNING_RATE="${QWEN_LEARNING_RATE:-1e-5}"
-WARMUP_STEPS="${QWEN_WARMUP_STEPS:-0.06}"
+WARMUP_STEPS="${QWEN_WARMUP_STEPS:-100}"
 EVAL_STEPS="${QWEN_EVAL_STEPS:-200}"
 SAVE_STEPS="${QWEN_SAVE_STEPS:-}"
 EVAL_MAX_SAMPLES="${QWEN_EVAL_MAX_SAMPLES:-500}"
@@ -86,7 +86,7 @@ Dataset & Training Hyperparameters:
   --grad-accum N            Gradient accumulation steps (default: 4)
   --epochs F                Training epochs (default: 1)
   --lr RATE                 Learning rate (default: 1e-5)
-  --warmup-steps V          Warmup steps (int >= 1) or ratio in [0, 1) (default: 0.06)
+  --warmup-steps N          Number of linear warmup steps (default: 100)
   --eval-steps N            Validation/checkpoint interval (default: 200)
   --save-steps N            Checkpoint save interval (default: same as --eval-steps)
   --eval-max-samples N      Validation cap during training eval (default: 500, 0=full)
