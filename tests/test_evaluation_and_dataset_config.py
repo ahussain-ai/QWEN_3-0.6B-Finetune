@@ -432,6 +432,66 @@ class DatasetConfigAndEvaluationTests(unittest.TestCase):
             self.assertIsNone(trained_only_res["comparison"])
             self.assertTrue((trained_only_out / "trained_results.json").is_file())
 
+    def test_warmup_steps_resolution_and_config(self):
+        from trl import SFTConfig
+        from training.engine import _resolve_warmup_kwargs
+
+        # config.py exposes WARMUP_STEPS (default 0.06), no WARMUP_RATIO
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import config, json; print(json.dumps({'has_ratio': hasattr(config, 'WARMUP_RATIO'), 'warmup': config.WARMUP_STEPS}))",
+            ],
+            cwd=str(Path(__file__).resolve().parent.parent),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        cfg_data = json.loads(proc.stdout.strip())
+        self.assertFalse(cfg_data["has_ratio"])
+        self.assertEqual(cfg_data["warmup"], 0.06)
+
+        env = dict(os.environ)
+        env["QWEN_WARMUP_STEPS"] = "120"
+        proc_override = subprocess.run(
+            [sys.executable, "-c", "import config; print(config.WARMUP_STEPS)"],
+            cwd=str(Path(__file__).resolve().parent.parent),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(float(proc_override.stdout.strip()), 120.0)
+
+        kw_ratio, _ = _resolve_warmup_kwargs(0.06)
+        kw_steps, _ = _resolve_warmup_kwargs(100)
+        kw_zero, _ = _resolve_warmup_kwargs(0)
+        self.assertEqual(kw_steps, {"warmup_steps": 100})
+        self.assertEqual(kw_zero, {"warmup_steps": 0})
+        if "warmup_ratio" not in SFTConfig.__dataclass_fields__:
+            self.assertEqual(kw_ratio, {"warmup_steps": 0.06})
+        with self.assertRaises(ValueError):
+            _resolve_warmup_kwargs(-1)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            SFTConfig(
+                output_dir=tmp_dir,
+                report_to="none",
+                use_cpu=not torch.cuda.is_available(),
+                bf16=False,
+                fp16=False,
+                **kw_ratio,
+            )
+            SFTConfig(
+                output_dir=tmp_dir,
+                report_to="none",
+                use_cpu=not torch.cuda.is_available(),
+                bf16=False,
+                fp16=False,
+                **kw_steps,
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -34,6 +34,7 @@ EVAL_BATCH_SIZE="${QWEN_PER_DEVICE_EVAL_BATCH_SIZE:-4}"
 GRAD_ACCUM="${QWEN_GRADIENT_ACCUMULATION_STEPS:-4}"
 NUM_EPOCHS="${QWEN_NUM_EPOCHS:-1}"
 LEARNING_RATE="${QWEN_LEARNING_RATE:-1e-5}"
+WARMUP_STEPS="${QWEN_WARMUP_STEPS:-0.06}"
 EVAL_STEPS="${QWEN_EVAL_STEPS:-200}"
 SAVE_STEPS="${QWEN_SAVE_STEPS:-}"
 EVAL_MAX_SAMPLES="${QWEN_EVAL_MAX_SAMPLES:-500}"
@@ -85,6 +86,7 @@ Dataset & Training Hyperparameters:
   --grad-accum N            Gradient accumulation steps (default: 4)
   --epochs F                Training epochs (default: 1)
   --lr RATE                 Learning rate (default: 1e-5)
+  --warmup-steps V          Warmup steps (int >= 1) or ratio in [0, 1) (default: 0.06)
   --eval-steps N            Validation/checkpoint interval (default: 200)
   --save-steps N            Checkpoint save interval (default: same as --eval-steps)
   --eval-max-samples N      Validation cap during training eval (default: 500, 0=full)
@@ -157,6 +159,7 @@ while [[ $# -gt 0 ]]; do
     --grad-accum) require_arg "$1" "${2:-}"; GRAD_ACCUM="$2"; shift 2 ;;
     --epochs) require_arg "$1" "${2:-}"; NUM_EPOCHS="$2"; shift 2 ;;
     --lr) require_arg "$1" "${2:-}"; LEARNING_RATE="$2"; shift 2 ;;
+    --warmup-steps) require_arg "$1" "${2:-}"; WARMUP_STEPS="$2"; shift 2 ;;
     --eval-steps) require_arg "$1" "${2:-}"; EVAL_STEPS="$2"; shift 2 ;;
     --save-steps) require_arg "$1" "${2:-}"; SAVE_STEPS="$2"; shift 2 ;;
     --eval-max-samples) require_arg "$1" "${2:-}"; EVAL_MAX_SAMPLES="$2"; shift 2 ;;
@@ -245,6 +248,7 @@ export QWEN_PER_DEVICE_EVAL_BATCH_SIZE="$EVAL_BATCH_SIZE"
 export QWEN_GRADIENT_ACCUMULATION_STEPS="$GRAD_ACCUM"
 export QWEN_NUM_EPOCHS="$NUM_EPOCHS"
 export QWEN_LEARNING_RATE="$LEARNING_RATE"
+export QWEN_WARMUP_STEPS="$WARMUP_STEPS"
 export QWEN_EVAL_STEPS="$EVAL_STEPS"
 export QWEN_SAVE_STEPS="$SAVE_STEPS"
 export QWEN_EVAL_MAX_SAMPLES="$EVAL_MAX_SAMPLES"
@@ -352,7 +356,7 @@ run_step() {
   echo "Log dir          : $LOG_DIR"
   echo "Max length       : $MAX_LENGTH"
   echo "English ratio    : $ENGLISH_RATIO (max_samples=$ENGLISH_MAX_SAMPLES)"
-  echo "Train batch/accum: $TRAIN_BATCH_SIZE x $GRAD_ACCUM | epochs=$NUM_EPOCHS | lr=$LEARNING_RATE"
+  echo "Train batch/accum: $TRAIN_BATCH_SIZE x $GRAD_ACCUM | epochs=$NUM_EPOCHS | lr=$LEARNING_RATE | warmup=$WARMUP_STEPS"
   echo "Eval/save steps  : $EVAL_STEPS / $SAVE_STEPS | val_cap=$EVAL_MAX_SAMPLES"
   echo "Auto-resume      : $AUTO_RESUME | Data-only: $DATA_ONLY | Dry-run: $DRY_RUN"
   if [[ -n "$PULL_FROM_HUB" ]]; then

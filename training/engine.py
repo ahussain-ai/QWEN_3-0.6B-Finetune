@@ -18,7 +18,7 @@ from config import (
     MODEL_NAME, DATA_DIR, OUTPUT_DIR, FINAL_DIR, NUM_EPOCHS, SEED,
     RESUME_FROM_CHECKPOINT, PER_DEVICE_BATCH_SIZE, PER_DEVICE_EVAL_BATCH_SIZE,
     GRADIENT_ACCUMULATION_STEPS, LEARNING_RATE, WEIGHT_DECAY,
-    WARMUP_STEPS, WARMUP_RATIO, PRECISION, VALIDATE_DATASET,
+    WARMUP_STEPS, PRECISION, VALIDATE_DATASET,
     MAX_LENGTH, ASSISTANT_ONLY_LOSS, ENABLE_THINKING, PACKING,
     ENGLISH_REPLAY_ENFORCE_SAMPLER, ENGLISH_REPLAY_RATIO,
     MAX_GRAD_NORM, GRADIENT_CHECKPOINTING, EVAL_STEPS,
@@ -88,17 +88,16 @@ def _resolve_chat_template_kwargs(enable_thinking):
     return {}
 
 
-def _resolve_warmup_kwargs(warmup_steps, warmup_ratio):
-    """Return SFTConfig warmup kwargs compatible with Transformers v4 and v5."""
+def _resolve_warmup_kwargs(warmup_steps):
+    """Return SFTConfig warmup kwargs using warmup_steps (with v4 ratio fallback if < 1)."""
     supports_warmup_ratio = "warmup_ratio" in SFTConfig.__dataclass_fields__
-    value = warmup_steps if warmup_steps is not None else warmup_ratio
-    if value < 0:
-        raise ValueError(f"Warmup value must be >= 0, got {value}.")
-    if value < 1:
+    if warmup_steps < 0:
+        raise ValueError(f"QWEN_WARMUP_STEPS must be >= 0, got {warmup_steps}.")
+    if 0 < warmup_steps < 1:
         if supports_warmup_ratio:
-            return {"warmup_ratio": float(value)}, f"{value:.4g} (ratio)"
-        return {"warmup_steps": float(value)}, f"{value:.4g} (ratio)"
-    steps = int(value)
+            return {"warmup_ratio": float(warmup_steps)}, f"{warmup_steps:.4g} (ratio)"
+        return {"warmup_steps": float(warmup_steps)}, f"{warmup_steps:.4g} (ratio via warmup_steps)"
+    steps = int(warmup_steps)
     return {"warmup_steps": steps}, f"{steps} steps"
 
 
@@ -275,9 +274,7 @@ def run_training():
         )
 
     use_fp16, use_bf16, precision_label = resolve_precision(PRECISION)
-    warmup_kwargs, warmup_label = _resolve_warmup_kwargs(
-        WARMUP_STEPS, WARMUP_RATIO
-    )
+    warmup_kwargs, warmup_label = _resolve_warmup_kwargs(WARMUP_STEPS)
     resume_checkpoint = _resolve_resume_checkpoint(
         RESUME_FROM_CHECKPOINT, OUTPUT_DIR
     )
