@@ -27,7 +27,7 @@ from config import (
     EARLY_STOPPING_THRESHOLD, LOAD_BEST_MODEL_AT_END,
     PAD_TOKEN_ID, PAD_TO_MULTIPLE_OF, DATALOADER_NUM_WORKERS, SPLIT_SEED,
     EVAL_COMPARE_BASE, EVAL_SPLITS, EVAL_GENERATION_SAMPLES,
-    EVAL_MAX_NEW_TOKENS, EVAL_TEMPERATURE, EVAL_TOP_P,
+    EVAL_MAX_NEW_TOKENS, EVAL_TEMPERATURE, EVAL_TOP_P,MAX_STEPS
 )
 from data.validate_dataset import (
     ensure_conversational_dataset,
@@ -335,6 +335,7 @@ def run_training():
         load_best_model_at_end=LOAD_BEST_MODEL_AT_END,
         metric_for_best_model="eval_loss",
         greater_is_better=False,
+        max_steps=MAX_STEPS,
 
         # Logging
         logging_strategy="steps",
