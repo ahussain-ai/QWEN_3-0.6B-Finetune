@@ -27,7 +27,7 @@ from config import (
     EARLY_STOPPING_THRESHOLD, LOAD_BEST_MODEL_AT_END,
     PAD_TOKEN_ID, PAD_TO_MULTIPLE_OF, DATALOADER_NUM_WORKERS, SPLIT_SEED,
     EVAL_COMPARE_BASE, EVAL_SPLITS, EVAL_GENERATION_SAMPLES,
-    EVAL_MAX_NEW_TOKENS, EVAL_TEMPERATURE, EVAL_TOP_P,MAX_STEPS
+    EVAL_MAX_NEW_TOKENS, EVAL_TEMPERATURE, EVAL_TOP_P,MAX_STEPS,
 )
 from data.validate_dataset import (
     ensure_conversational_dataset,
@@ -261,6 +261,10 @@ def run_training():
         raise ValueError(
             f"EARLY_STOPPING_PATIENCE must be >= 0, got {EARLY_STOPPING_PATIENCE}."
         )
+    if MAX_STEPS == 0 or MAX_STEPS < -1:
+        raise ValueError(
+            f"QWEN_MAX_STEPS must be -1 (disabled) or > 0, got {MAX_STEPS}."
+        )
     if LOAD_BEST_MODEL_AT_END and SAVE_STEPS % EVAL_STEPS != 0:
         raise ValueError(
             f"SAVE_STEPS ({SAVE_STEPS}) must be a multiple of EVAL_STEPS ({EVAL_STEPS}) "
@@ -413,6 +417,7 @@ def run_training():
     print("=" * 65)
 
     print(f"Epochs: {NUM_EPOCHS}")
+    print(f"Max steps: {MAX_STEPS if MAX_STEPS > 0 else 'DISABLED (epoch-based)'}")
     print(f"Seed: {SEED}")
     print(
         "Resume from checkpoint: "

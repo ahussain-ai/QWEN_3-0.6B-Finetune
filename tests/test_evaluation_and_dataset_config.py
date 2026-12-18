@@ -436,12 +436,12 @@ class DatasetConfigAndEvaluationTests(unittest.TestCase):
         from trl import SFTConfig
         from training.engine import _resolve_warmup_kwargs
 
-        # config.py exposes integer WARMUP_STEPS (default 100), no WARMUP_RATIO
+        # config.py exposes integer WARMUP_STEPS (default 100), MAX_STEPS (-1), no WARMUP_RATIO
         proc = subprocess.run(
             [
                 sys.executable,
                 "-c",
-                "import config, json; print(json.dumps({'has_ratio': hasattr(config, 'WARMUP_RATIO'), 'warmup': config.WARMUP_STEPS, 'is_int': isinstance(config.WARMUP_STEPS, int)}))",
+                "import config, json; print(json.dumps({'has_ratio': hasattr(config, 'WARMUP_RATIO'), 'warmup': config.WARMUP_STEPS, 'is_int': isinstance(config.WARMUP_STEPS, int), 'max_steps': config.MAX_STEPS}))",
             ],
             cwd=str(Path(__file__).resolve().parent.parent),
             capture_output=True,
@@ -452,18 +452,21 @@ class DatasetConfigAndEvaluationTests(unittest.TestCase):
         self.assertFalse(cfg_data["has_ratio"])
         self.assertTrue(cfg_data["is_int"])
         self.assertEqual(cfg_data["warmup"], 100)
+        self.assertEqual(cfg_data["max_steps"], -1)
 
         env = dict(os.environ)
         env["QWEN_WARMUP_STEPS"] = "200"
+        env["QWEN_MAX_STEPS"] = "2000"
         proc_override = subprocess.run(
-            [sys.executable, "-c", "import config; print(config.WARMUP_STEPS)"],
+            [sys.executable, "-c", "import config, json; print(json.dumps([config.WARMUP_STEPS, config.MAX_STEPS]))"],
             cwd=str(Path(__file__).resolve().parent.parent),
             env=env,
             capture_output=True,
             text=True,
             check=True,
         )
-        self.assertEqual(int(proc_override.stdout.strip()), 200)
+        ov_vals = json.loads(proc_override.stdout.strip())
+        self.assertEqual(ov_vals, [200, 2000])
 
         kw_ratio, _ = _resolve_warmup_kwargs(0.06)
         kw_steps, _ = _resolve_warmup_kwargs(100)
