@@ -30,6 +30,7 @@ from config import (
     EVAL_MAX_NEW_TOKENS, EVAL_TEMPERATURE, EVAL_TOP_P,MAX_STEPS,
 )
 from data.validate_dataset import (
+    ensure_assistant_chat_template,
     ensure_conversational_dataset,
     load_tokenizer,
     validate_dataset,
@@ -170,6 +171,11 @@ def run_training():
     print("Loading tokenizer...", flush=True)
 
     tokenizer = load_tokenizer(MODEL_NAME, expected_pad_token_id=PAD_TOKEN_ID)
+    if ASSISTANT_ONLY_LOSS and ensure_assistant_chat_template(tokenizer):
+        print(
+            "Patched tokenizer chat_template with {% generation %} markers for assistant_only_loss.",
+            flush=True,
+        )
 
     # DATASETS
 

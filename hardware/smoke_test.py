@@ -18,7 +18,11 @@ from config import (
     PAD_TOKEN_ID,
     PRECISION,
 )
-from data.validate_dataset import ensure_conversational_dataset, load_tokenizer
+from data.validate_dataset import (
+    ensure_assistant_chat_template,
+    ensure_conversational_dataset,
+    load_tokenizer,
+)
 from training.engine import _resolve_chat_template_kwargs, resolve_precision
 
 
@@ -32,6 +36,8 @@ def run_smoke_test(model_name=MODEL_NAME, data_dir=DATA_DIR, sample_count=1):
     print("Device:", device)
 
     tokenizer = load_tokenizer(model_name, expected_pad_token_id=PAD_TOKEN_ID)
+    if ASSISTANT_ONLY_LOSS and ensure_assistant_chat_template(tokenizer):
+        print("Patched tokenizer chat_template with {% generation %} markers for assistant_only_loss.", flush=True)
 
     use_fp16, use_bf16, _ = resolve_precision(PRECISION)
     model_dtype = (

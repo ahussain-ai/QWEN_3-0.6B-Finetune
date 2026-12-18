@@ -28,6 +28,7 @@ from data.prepare_dataset import (
 )
 from data.validate_dataset import (
     build_assistant_only_labels,
+    ensure_assistant_chat_template,
     ensure_conversational_dataset,
     load_tokenizer,
     validate_dataset,
@@ -465,6 +466,30 @@ class EnglishReplayPipelineTests(unittest.TestCase):
             labels = batch["labels"]
             self.assertGreater(int((labels == -100).sum()), 0)
             self.assertGreater(int((labels != -100).sum()), 0)
+
+    def test_ensure_assistant_chat_template_fallback_without_trl_patcher(self):
+        from unittest.mock import patch
+
+        tok = load_tokenizer(MODEL_NAME, expected_pad_token_id=PAD_TOKEN_ID)
+        self.assertNotIn("{% generation %}", tok.chat_template)
+        with patch.dict(sys.modules, {"trl.chat_template_utils": None}):
+            changed = ensure_assistant_chat_template(tok)
+        self.assertTrue(changed)
+        self.assertIn("{%- generation %}", tok.chat_template)
+        # Idempotent once markers exist
+        self.assertFalse(ensure_assistant_chat_template(tok))
+        out = tok.apply_chat_template(
+            [
+                {"role": "user", "content": "What is 2+2?"},
+                {"role": "assistant", "content": "4"},
+            ],
+            tokenize=True,
+            return_dict=True,
+            return_assistant_tokens_mask=True,
+            enable_thinking=False,
+        )
+        self.assertIn(1, out["assistant_masks"])
+        self.assertIn(0, out["assistant_masks"])
 
 
 if __name__ == "__main__":
