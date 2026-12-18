@@ -149,7 +149,17 @@ def load_tokenizer(model_name, expected_pad_token_id=None):
 
 def ensure_assistant_chat_template(tokenizer):
     """Ensure tokenizer.chat_template has {% generation %} markers for TRL assistant_only_loss."""
-    tmpl = getattr(tokenizer, "chat_template", None) or ""
+    raw_tmpl = getattr(tokenizer, "chat_template", None)
+    if isinstance(raw_tmpl, dict):
+        tmpl = raw_tmpl.get("default") or ""
+    else:
+        tmpl = raw_tmpl or ""
+    if not isinstance(tmpl, str) or not tmpl:
+        try:
+            tmpl = tokenizer.get_chat_template() or ""
+        except Exception:
+            tmpl = ""
+
     if _GENERATION_MARKER_RE.search(tmpl):
         return False
 
@@ -157,20 +167,29 @@ def ensure_assistant_chat_template(tokenizer):
     try:
         from trl.chat_template_utils import get_training_chat_template
 
-        patched = get_training_chat_template(tokenizer)
+        candidate = get_training_chat_template(tokenizer)
+        if isinstance(candidate, str) and _GENERATION_MARKER_RE.search(candidate):
+            patched = candidate
     except Exception:
         patched = None
 
-    if not patched and "<|im_start|>" in tmpl and "<|im_end|>" in tmpl and "enable_thinking" in tmpl:
-        patched = _QWEN3_TRAINING_CHAT_TEMPLATE
+    if not patched and "<|im_start|>" in tmpl and "<|im_end|>" in tmpl:
+        if "enable_thinking" in tmpl or "<think>" in tmpl:
+            patched = _QWEN3_TRAINING_CHAT_TEMPLATE
 
     if patched:
         tokenizer.chat_template = patched
 
-    if not _GENERATION_MARKER_RE.search(getattr(tokenizer, "chat_template", None) or ""):
+    after_tmpl = getattr(tokenizer, "chat_template", None)
+    if isinstance(after_tmpl, dict):
+        after_tmpl = after_tmpl.get("default") or ""
+    if not isinstance(after_tmpl, str) or not _GENERATION_MARKER_RE.search(after_tmpl):
         raise ValueError(
             "Tokenizer chat_template lacks {% generation %} markers required by "
-            "assistant_only_loss=True and could not be auto-patched."
+            "assistant_only_loss=True and could not be auto-patched "
+            f"(type={type(raw_tmpl).__name__}, len={len(tmpl)}, "
+            f"has_im_start={'<|im_start|>' in tmpl}, "
+            f"has_enable_thinking={'enable_thinking' in tmpl})."
         )
 
     probe = tokenizer.apply_chat_template(

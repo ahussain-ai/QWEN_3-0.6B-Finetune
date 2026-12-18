@@ -471,13 +471,22 @@ class EnglishReplayPipelineTests(unittest.TestCase):
         from unittest.mock import patch
 
         tok = load_tokenizer(MODEL_NAME, expected_pad_token_id=PAD_TOKEN_ID)
-        self.assertNotIn("{% generation %}", tok.chat_template)
+        orig_tmpl = tok.chat_template
+        self.assertNotIn("{% generation %}", orig_tmpl)
         with patch.dict(sys.modules, {"trl.chat_template_utils": None}):
             changed = ensure_assistant_chat_template(tok)
         self.assertTrue(changed)
         self.assertIn("{%- generation %}", tok.chat_template)
         # Idempotent once markers exist
         self.assertFalse(ensure_assistant_chat_template(tok))
+
+        # Also falls back if a TRL helper returns a template without {% generation %} markers
+        tok.chat_template = orig_tmpl
+        with patch("trl.chat_template_utils.get_training_chat_template", return_value=orig_tmpl):
+            changed2 = ensure_assistant_chat_template(tok)
+        self.assertTrue(changed2)
+        self.assertIn("{%- generation %}", tok.chat_template)
+
         out = tok.apply_chat_template(
             [
                 {"role": "user", "content": "What is 2+2?"},
