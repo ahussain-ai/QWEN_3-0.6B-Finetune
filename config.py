@@ -129,6 +129,7 @@ EVAL_SAMPLE_SEED = int(os.getenv("QWEN_EVAL_SAMPLE_SEED", str(SPLIT_SEED)))
 SAVE_STEPS = int(os.getenv("QWEN_SAVE_STEPS", str(EVAL_STEPS)))
 LOGGING_STEPS = int(os.getenv("QWEN_LOGGING_STEPS", "10"))
 SAVE_TOTAL_LIMIT = int(os.getenv("QWEN_SAVE_TOTAL_LIMIT", "2"))
+MAX_STEPS = int(os.getenv("QWEN_MAX_STEPS", "-1"))
 
 # Early stopping (set QWEN_EARLY_STOPPING_PATIENCE=0 to disable)
 EARLY_STOPPING_PATIENCE = int(os.getenv("QWEN_EARLY_STOPPING_PATIENCE", "3"))
